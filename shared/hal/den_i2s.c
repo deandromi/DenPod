@@ -305,20 +305,25 @@ den_err den_i2s_stop(den_i2s *i2s)
     if ((i2s == NULL) || (i2s->initialised == 0u)) {
         return DEN_ERR_STATE;
     }
-    if (i2s->running == 0u) {
-        return DEN_OK;
-    }
 
-    i2s_channel_stop();
-    for (budget = 0u; budget < DEN_I2S_STOP_POLLS; budget++) {
-        if ((den_hw_read32(DEN_DMAC0_CH2_CONFIG) & DMAC_CONFIG_A_BIT) == 0u) {
-            break;
+    if (i2s->running != 0u) {
+        i2s_channel_stop();
+        for (budget = 0u; budget < DEN_I2S_STOP_POLLS; budget++) {
+            if ((den_hw_read32(DEN_DMAC0_CH2_CONFIG) & DMAC_CONFIG_A_BIT) == 0u) {
+                break;
+            }
+        }
+        if (budget == DEN_I2S_STOP_POLLS) {
+            err = DEN_ERR_TIMEOUT;
         }
     }
-    if (budget == DEN_I2S_STOP_POLLS) {
-        err = DEN_ERR_TIMEOUT;
-    }
 
+    /* The transmitter and its clock come down whether or not a transfer was
+     * running: init ungated the clock and raised CLKCON, and a stop that
+     * returned early here would leave both on, spending power for nothing.
+     * Writing STOP and clearing CLKCON are idempotent, and the clock disable
+     * is a read-modify-write that is safe on an already-gated block, so a
+     * second stop remains the same DEN_OK. */
     den_hw_write32(DEN_I2S_TXCOM, DEN_I2S_TXCOM_STOP);
     den_hw_write32(DEN_I2S_CLKCON, 0u);
     (void)den_clock_disable(DEN_I2S_CLOCK_GATE);

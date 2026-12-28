@@ -298,6 +298,17 @@ $(BUILD)/den_test_codec: den_test_codec.c $(CODEC_SHARED) $(CODEC_FAKES) \
 	$(HOST_CC) $(HOST_CFLAGS) -o $@ den_test_codec.c $(CODEC_SHARED) \
 	  $(CODEC_FAKES)
 
+# The volume-pair rollback suite is standalone: it provides its own bus and
+# PMU stubs so it can refuse a named codec register, which the shared register-
+# level fake cannot express. Only den_codec.c is linked — no den_i2c.c, no
+# den_pmu.c, no fakes.
+$(BUILD)/den_test_codec_volume: den_test_codec_volume.c \
+                                ../../../shared/hal/den_codec.c \
+                                $(HEADERS) den_check.h
+	@mkdir -p $(BUILD)
+	$(HOST_CC) $(HOST_CFLAGS) -o $@ den_test_codec_volume.c \
+	  ../../../shared/hal/den_codec.c
+
 # --- the I2S transmitter and its DMA ----------------------------------------
 
 $(BUILD)/den_test_i2s: den_test_i2s.c $(I2S_SHARED) $(I2S_FAKES) $(HEADERS) \
@@ -329,11 +340,13 @@ $(BUILD)/den_test_power: den_test_power.c $(POWER_SHARED) $(POWER_FAKES) \
 test: $(BUILD)/test_display $(BUILD)/den_test_i2c $(CORE_TESTS) \
       $(INPUT_TESTS) $(TIMER_TESTS) $(BUILD)/den_test_usb \
       $(BUILD)/test_ata_6g $(BUILD)/den_test_codec $(BUILD)/den_test_i2s \
-      $(BUILD)/den_test_battery $(BUILD)/den_test_power
+      $(BUILD)/den_test_battery $(BUILD)/den_test_power \
+      $(BUILD)/den_test_codec_volume
 	@set -e; for suite in $(BUILD)/test_display $(BUILD)/den_test_i2c \
 	  $(CORE_TESTS) $(INPUT_TESTS) $(TIMER_TESTS) $(BUILD)/den_test_usb \
 	  $(BUILD)/test_ata_6g $(BUILD)/den_test_codec $(BUILD)/den_test_i2s \
-	  $(BUILD)/den_test_battery $(BUILD)/den_test_power; do \
+	  $(BUILD)/den_test_battery $(BUILD)/den_test_power \
+	  $(BUILD)/den_test_codec_volume; do \
 	  echo "== $$suite"; ./$$suite; done
 
 render: $(BUILD)/render_patterns

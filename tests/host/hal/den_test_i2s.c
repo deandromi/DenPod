@@ -586,6 +586,40 @@ static void case_restart_ungates_clock(void)
     DEN_CHECK_EQ(den_i2s_write(&g_i2s, g_frames, 128u), 128u);
 }
 
+/* H2 regression: init ungates the clock and raises CLKCON. A stop that
+ * returned early because running==0 left both on, spending power for nothing.
+ * The stop contract applies whether or not a transfer was ever started. */
+static void case_stop_after_init_without_start_gates_clock(void)
+{
+    fresh();
+    DEN_CHECK_EQ(den_i2s_init(&g_i2s, 44100u), DEN_OK);
+    DEN_CHECK(den_fake_clock_enabled(DEN_I2S_CLOCK_GATE));
+    DEN_CHECK_EQ(s_clkcon, 1u);
+    DEN_CHECK_EQ(g_i2s.running, 0u);
+
+    /* Stop without ever starting: the clock must come down anyway. */
+    DEN_CHECK_EQ(den_i2s_stop(&g_i2s), DEN_OK);
+    DEN_CHECK(!den_fake_clock_enabled(DEN_I2S_CLOCK_GATE));
+    DEN_CHECK_EQ(g_i2s.running, 0u);
+    DEN_CHECK_EQ(g_i2s.active, 0xFFu);
+
+    /* A second stop is still the same idempotent DEN_OK. Its register writes
+     * land on an already-gated block — harmless on hardware, where a gated
+     * write is ignored — so s_gated_writes may count them; the contract is
+     * the return value and the clock state, not the write count. */
+    DEN_CHECK_EQ(den_i2s_stop(&g_i2s), DEN_OK);
+    DEN_CHECK(!den_fake_clock_enabled(DEN_I2S_CLOCK_GATE));
+
+    /* And the module can still be started afterwards: start re-enables the
+     * gate before touching CLKCON or TXCOM. */
+    s_gated_writes = 0u;
+    DEN_CHECK_EQ(den_i2s_start(&g_i2s), DEN_OK);
+    DEN_CHECK(den_fake_clock_enabled(DEN_I2S_CLOCK_GATE));
+    DEN_CHECK_EQ(s_clkcon, 1u);
+    DEN_CHECK_EQ(s_txcom, 0xEu);
+    DEN_CHECK_EQ(s_gated_writes, 0u);
+}
+
 int main(void)
 {
     case_init();
@@ -599,6 +633,7 @@ int main(void)
     case_write_word_copy_and_fallback();
     case_rate_change();
     case_restart_ungates_clock();
+    case_stop_after_init_without_start_gates_clock();
 
     return den_check_report("den_test_i2s");
 }

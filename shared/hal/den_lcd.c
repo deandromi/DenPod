@@ -677,11 +677,17 @@ den_err den_lcd_push_start(den_lcd *lcd, const void *pixels, uint32_t n_pixels)
 /* Disable a failed push and retain its source until ACTIVE falls. Clearing the
  * channel enable does not necessarily retire the in-flight PL080 transfer, so
  * returning the error immediately could let the caller overwrite live DMA
- * memory. The error is sticky while the stop drains; done is the release. */
+ * memory. The error is sticky while the stop drains; done is the release.
+ *
+ * The drain is bounded (§10.9): push_polls is reset here and counted again in
+ * den_lcd_push_poll's sticky-error path. A controller that never drops ACTIVE
+ * force-retires at DEN_LCD_POLL_LIMIT rather than holding the source buffer
+ * hostage forever — a wedged DMA must not become an infinite DEN_OK. */
 static den_err lcd_stop_push(den_lcd *lcd, uint32_t cfg, den_err error,
                              uint8_t *done)
 {
     lcd->push_error = error;
+    lcd->push_polls = 0u;
     den_hw_write32(DEN_DMA_CH_CONFIG, cfg & ~(DEN_DMA_CONFIG_E | DEN_DMA_CH_ACTIVE));
     den_hw_write32(DEN_DMA_INTTCCLR, 1u);
     den_hw_write32(DEN_DMA_INTERRCLR, 1u);
@@ -721,9 +727,21 @@ den_err den_lcd_push_poll(den_lcd *lcd, uint8_t *done)
 
         /* The disable was already written when the error was latched. Only
          * retire the source here; writing disable again must not restart or
-         * prolong the controller's stop. */
+         * prolong the controller's stop. The drain is bounded: a controller
+         * that never drops ACTIVE force-retires at the poll limit rather than
+         * returning DEN_OK forever with the source still DMA-owned (§10.9). */
         if ((cfg & DEN_DMA_CH_ACTIVE) != 0u)
         {
+            lcd->push_polls++;
+            if (lcd->push_polls >= DEN_LCD_POLL_LIMIT)
+            {
+                den_hw_write32(DEN_DMA_INTTCCLR, 1u);
+                den_hw_write32(DEN_DMA_INTERRCLR, 1u);
+                lcd->push_pending = 0u;
+                lcd->push_error = DEN_OK;
+                *done = 1u;
+                return error;
+            }
             *done = 0u;
             return DEN_OK;
         }

@@ -132,8 +132,13 @@ void den_pattern_bar(den_fb *fb, den_bar *bar, den_rgb565 background,
 {
     uint32_t next;
 
-    if ((fb == NULL) || (fb->pixels == NULL) || (bar == NULL)
-        || (bar->width == 0u) || ((uint32_t)bar->x + bar->width > DEN_FB_W))
+    /* A flush in flight refuses every draw (den_fb.h's contract), so the bar
+     * refuses with it: stepping x while both fills are no-ops would leave the
+     * panel showing the bar where it was while the model walked on, and the
+     * next real step would erase columns nothing had drawn. */
+    if ((fb == NULL) || (fb->pixels == NULL) || (fb->flushing != 0u)
+        || (bar == NULL) || (bar->width == 0u)
+        || ((uint32_t)bar->x + bar->width > DEN_FB_W))
     {
         return;
     }

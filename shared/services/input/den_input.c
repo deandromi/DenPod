@@ -183,7 +183,11 @@ den_err den_input_poll(den_input *in, den_input_event *out)
     }
     if (raw.hold_changed != 0u)
     {
-        in->blocked_down |= raw.down;
+        /* Hold came off. Reconcile the block list with the buttons really
+         * down instead of ORing into it: a button pressed under Hold and
+         * already released keeps no stale bit past the flip, and one still
+         * down stays blocked until its real release (§6.6). */
+        in->blocked_down = raw.down;
         burst_reset(in);
         den_wheel_reset_quarter(&in->wheel);
         out->rows = 0;

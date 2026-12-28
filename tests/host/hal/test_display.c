@@ -589,6 +589,55 @@ static int case_no_drawing_during_a_flush(void)
     return 0;
 }
 
+/* --- H4 regression: the bar holds its position while a flush is in flight -- */
+
+static int case_bar_holds_position_during_a_flush(void)
+{
+    den_bar bar;
+
+    fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
+    CHECK_EQ(boot_with_light(), DEN_OK);
+    den_fb_fill_all(&b.fb, (den_rgb565)DEN_RGB565_BLACK);
+
+    /* One ordinary step outside any flush: erase at 40, draw at 41. */
+    den_bar_init(&bar, 40u, 8u);
+    den_pattern_bar(&b.fb, &bar, (den_rgb565)DEN_RGB565_BLACK,
+                    (den_rgb565)DEN_RGB565_WHITE);
+    CHECK_EQ(bar.x, 41u);
+    CHECK_EQ(b.fb.pixels[40u], DEN_RGB565_BLACK);
+    CHECK_EQ(b.fb.pixels[41u], DEN_RGB565_WHITE);
+    CHECK_EQ(b.fb.pixels[48u], DEN_RGB565_WHITE);
+    CHECK_EQ(b.fb.pixels[49u], DEN_RGB565_BLACK);
+
+    /* A flush in flight refuses every draw (den_fb.h's contract), so the
+     * pattern must refuse with it rather than step a position nothing was
+     * drawn at. Pre-fix the two calls below walked bar.x to 43 while both
+     * fill_rects were no-ops: the panel kept showing the bar at 41 while the
+     * model had walked on, and the next real step erased columns nothing had
+     * drawn, stranding the old bar's pixels on the panel. */
+    CHECK_EQ(den_fb_flush_begin(&b.fb), DEN_OK);
+    den_pattern_bar(&b.fb, &bar, (den_rgb565)DEN_RGB565_BLACK,
+                    (den_rgb565)DEN_RGB565_WHITE);
+    CHECK_EQ(bar.x, 41u);
+    den_pattern_bar(&b.fb, &bar, (den_rgb565)DEN_RGB565_BLACK,
+                    (den_rgb565)DEN_RGB565_WHITE);
+    CHECK_EQ(bar.x, 41u);
+    CHECK_EQ(b.fb.pixels[40u], DEN_RGB565_BLACK);
+    CHECK_EQ(b.fb.pixels[41u], DEN_RGB565_WHITE);
+    CHECK_EQ(b.fb.pixels[48u], DEN_RGB565_WHITE);
+
+    /* The flush completes, and the bar resumes from where it stood. */
+    CHECK_EQ(den_bringup_flush(&b), DEN_OK);
+    CHECK_EQ(b.fb.flushing, 0u);
+    den_pattern_bar(&b.fb, &bar, (den_rgb565)DEN_RGB565_BLACK,
+                    (den_rgb565)DEN_RGB565_WHITE);
+    CHECK_EQ(bar.x, 42u);
+    CHECK_EQ(b.fb.pixels[41u], DEN_RGB565_BLACK);
+    CHECK_EQ(b.fb.pixels[42u], DEN_RGB565_WHITE);
+    CHECK_EQ(b.fb.pixels[49u], DEN_RGB565_WHITE);
+    return 0;
+}
+
 /* --- the controller's clock, one gate and one address ---------------------- */
 
 static int case_the_controller_clock_is_one_gate(void)
@@ -1136,6 +1185,62 @@ static int case_wake_prepare_while_push_pending(void)
     return 0;
 }
 
+/* --- H1 regression: the sticky-error drain is bounded --------------------- */
+
+static int case_sticky_error_drain_is_bounded(void)
+{
+    uint8_t done = 0u;
+    den_err err = DEN_OK;
+    uint32_t guard;
+
+    fresh(0u, (uint16_t)DEN_LCD_CMD_8, 0u);
+    CHECK_EQ(boot_with_light(), DEN_OK);
+
+    /* The DMA never completes on its own (timeout) and ACTIVE never falls
+     * after the disable (wedged controller). */
+    fp_set_dma_polls(0xFFFFFFFFu);
+    fp_set_dma_disable_polls(0xFFFFFFFFu);
+
+    CHECK_EQ(den_lcd_push_start(&b.lcd, b.pixels, 64u), DEN_OK);
+    CHECK_EQ(b.lcd.push_pending, 1u);
+
+    /* Poll until the timeout latches the sticky error. The first
+     * DEN_LCD_POLL_LIMIT polls are the transfer wait; the timeout then
+     * disables the channel and latches DEN_ERR_TIMEOUT. */
+    for (guard = 0u; (guard < 200000u) && (b.lcd.push_error == DEN_OK); guard++)
+    {
+        err = den_lcd_push_poll(&b.lcd, &done);
+    }
+    CHECK_EQ(b.lcd.push_error, DEN_ERR_TIMEOUT);
+    CHECK_EQ(b.lcd.push_pending, 1u); /* still draining: ACTIVE never fell */
+
+    /* Now the drain: each poll returns DEN_OK with done==0 while ACTIVE is
+     * up, but the drain is bounded by DEN_LCD_POLL_LIMIT. After that bound
+     * the driver force-retires and returns the saved error with done==1 —
+     * it must not return DEN_OK forever with the source still DMA-owned. */
+    done = 0u;
+    err = DEN_OK;
+    for (guard = 0u; (guard < 200000u) && (done == 0u); guard++)
+    {
+        err = den_lcd_push_poll(&b.lcd, &done);
+        if (done == 0u)
+        {
+            CHECK_EQ(err, DEN_OK);
+        }
+    }
+
+    /* The drain terminated inside the bound, with the saved error. */
+    CHECK_EQ(done, 1u);
+    CHECK_EQ(err, DEN_ERR_TIMEOUT);
+    CHECK_EQ(b.lcd.push_pending, 0u);
+    CHECK_EQ(b.lcd.push_error, DEN_OK);
+
+    /* The drain took no more than DEN_LCD_POLL_LIMIT polls after the error
+     * was latched (plus the one poll that latched it). */
+    CHECK(guard <= 100001u);
+    return 0;
+}
+
 int main(void)
 {
     static const struct den_test_case cases[] = {
@@ -1157,6 +1262,8 @@ int main(void)
         { "no PMU still boots", case_no_pmu_still_boots },
         { "self-test page", case_selftest_page },
         { "no drawing during a flush", case_no_drawing_during_a_flush },
+        { "the bar holds its position during a flush",
+          case_bar_holds_position_during_a_flush },
         { "clock arithmetic", case_clock_arithmetic },
         { "guards", case_guards },
         { "6G cold-boot preinit and ATA rail", case_board_preinit },
@@ -1174,7 +1281,9 @@ int main(void)
         { "NULL arguments are refused without a dereference",
           case_null_guards },
         { "wake prepare refuses while a push is pending",
-          case_wake_prepare_while_push_pending }
+          case_wake_prepare_while_push_pending },
+        { "sticky-error drain is bounded",
+          case_sticky_error_drain_is_bounded }
     };
 
     return den_test_run("hal/panel",

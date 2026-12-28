@@ -323,6 +323,16 @@ den_err den_codec_set_volume(den_codec *codec, uint8_t vol_255,
     err = codec_write(codec, DEN_CODEC_REG_HPACTL, value);
     if (err == DEN_OK) {
         err = codec_write(codec, DEN_CODEC_REG_HPBCTL, value);
+        if (err != DEN_OK) {
+            /* The second channel refused after the first accepted: put the
+             * first back so the pair stays matched and the software state
+             * remains a truthful description of the hardware. A rollback
+             * that also fails leaves the bus error as the answer — the
+             * caller knows the volume is not what it asked for. */
+            uint8_t previous = den_codec_volume_register(codec->volume,
+                                                         codec->limit_enabled);
+            (void)codec_write(codec, DEN_CODEC_REG_HPACTL, previous);
+        }
     }
     if (err == DEN_OK) {
         codec->volume = vol_255;

@@ -562,6 +562,33 @@ static void case_idle_us(void)
     DEN_CHECK_EQ(s_tfdata0, 120u);
 }
 
+/* H6 regression: a wake-mask bit that another owner enabled before idle_us
+ * must survive the sleep. Clearing the whole mask on the way out would
+ * silently disarm a pre-existing wake source. */
+static void case_idle_preserves_preenabled_wake_bits(void)
+{
+    fresh();
+
+    /* Bit 7 is in the wake mask and was already enabled by another owner.
+     * Bit 5 is outside the mask entirely. */
+    s_vic_enable = (1u << 7) | (1u << 5);
+    den_fake_hw_set_wakeup_us(500u);
+
+    DEN_CHECK_EQ(den_board_6g_idle_us(5000u), DEN_OK);
+    DEN_CHECK_EQ(den_fake_hw_wfi_calls(), 1u);
+
+    /* Both pre-existing enables survive: bit 7 because the clear mask
+     * excludes bits that were already set, bit 5 because it was never in
+     * the wake mask at all. */
+    DEN_CHECK_EQ(s_vic_enable, (1u << 7) | (1u << 5));
+
+    /* The INTENCLEAR write must not have included bit 7. */
+    DEN_CHECK(log_find(R_VIC0_INTENCLEAR, (1u << 7), 0u) < 0);
+
+    /* The wake-mask bits that were NOT pre-enabled (16, 23) are cleared. */
+    DEN_CHECK(log_find(R_VIC0_INTENCLEAR, (1u << 16) | (1u << 23), 0u) >= 0);
+}
+
 /* --- peripheral power gates ----------------------------------------------- */
 
 static void case_wheel_power(void)
@@ -655,6 +682,7 @@ int main(void)
     case_busy_never_clears_is_bounded();
     case_voltage_refusal_blocks_a_step_up();
     case_idle_us();
+    case_idle_preserves_preenabled_wake_bits();
     case_wheel_power();
     case_lcd_clock_gates_only_the_lcd();
     case_disable_unused_sram_gates_only_sm1();

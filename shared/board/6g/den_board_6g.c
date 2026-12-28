@@ -1314,7 +1314,12 @@ den_err den_board_6g_idle_us(uint32_t max_us)
 
     den_hw_write32(DEN_BOARD_TFCMD, 0u);
     den_hw_write32(DEN_BOARD_TSTAT, DEN_BOARD_TSTAT_CLEAR);
-    den_hw_write32(DEN_BOARD_VIC0_INTENCLEAR, DEN_BOARD_VIC0_WAKE_MASK);
+    /* Clear only the wake bits this idle enabled. Bits that were already
+     * set in INTENABLE belong to another owner and must survive the sleep;
+     * clearing the whole mask would silently disarm a pre-existing wake
+     * source. */
+    den_hw_write32(DEN_BOARD_VIC0_INTENCLEAR,
+                   DEN_BOARD_VIC0_WAKE_MASK & ~vic);
     return DEN_OK;
 }
 

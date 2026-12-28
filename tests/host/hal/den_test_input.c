@@ -303,6 +303,76 @@ static void test_hold_blocks_everything(void)
     DEN_CHECK_EQ(s_event.down, (uint8_t)(DEN_INPUT_BTN_CENTRE | DEN_INPUT_BTN_PLAY));
 }
 
+static void test_a_button_released_under_hold_leaves_no_stale_block(void)
+{
+    setup();
+
+    press(DEN_WHEEL_RAW_HOLD, 1);
+    DEN_CHECK_EQ(s_event.hold, 1u);
+
+    /* Centre pressed and released entirely under Hold: both passes are
+     * blocked, and the release is real — the button is up. */
+    press(DEN_WHEEL_RAW_CENTRE, 1);
+    DEN_CHECK_EQ(s_event.pressed, 0u);
+    DEN_CHECK_EQ(s_event.down, 0u);
+    press(DEN_WHEEL_RAW_CENTRE, 0);
+    DEN_CHECK_EQ(s_event.pressed, 0u);
+    DEN_CHECK_EQ(s_event.down, 0u);
+
+    /* Hold comes off with every button up. The block list is reconciled with
+     * the buttons really down at the flip, not ORed forward: a released
+     * button keeps no stale bit past it (H3), so no later pass can inherit a
+     * block this button never earned. The check is on the service's own
+     * state because the stale bit is the defect; the per-pass clear below
+     * the flip used to mask it before it could swallow an edge. */
+    press(DEN_WHEEL_RAW_HOLD, 0);
+    DEN_CHECK_EQ(s_event.hold, 0u);
+    DEN_CHECK_EQ(s_event.hold_changed, 1u);
+    DEN_CHECK_EQ(s_input.blocked_down, 0u);
+
+    /* The fresh press after the flip fires normally. */
+    press(DEN_WHEEL_RAW_CENTRE, 1);
+    DEN_CHECK_EQ(s_event.pressed, DEN_INPUT_BTN_CENTRE);
+    DEN_CHECK_EQ(s_event.down, DEN_INPUT_BTN_CENTRE);
+}
+
+static void test_a_button_down_on_the_flip_pass_stays_blocked_until_release(void)
+{
+    setup();
+
+    press(DEN_WHEEL_RAW_HOLD, 1);
+    DEN_CHECK_EQ(s_event.hold, 1u);
+
+    /* Hold comes off and Centre goes down between the same two polls, so the
+     * debounce settles both on one pass: the flip pass carries Centre's
+     * edge. §6.6: the flipping pass reports the flip and nothing else. */
+    den_fake_wheel_press(DEN_WHEEL_RAW_HOLD, 0);
+    den_fake_wheel_press(DEN_WHEEL_RAW_CENTRE, 1);
+    (void)den_input_poll(&s_input, &s_event); /* observes the word; not settled */
+    DEN_CHECK_EQ(s_event.hold, 1u);
+    quiet_pass(DEN_WHEEL_DEBOUNCE_US);        /* settles: the flip pass */
+    DEN_CHECK_EQ(s_event.hold, 0u);
+    DEN_CHECK_EQ(s_event.hold_changed, 1u);
+    DEN_CHECK_EQ(s_event.pressed, 0u);
+    DEN_CHECK_EQ(s_event.down, 0u);
+
+    /* The button that went down on the flip pass is not adopted as a fresh
+     * down state on the next pass: it stays suppressed until its real
+     * release, so no Menu hold §6.6 forbids can start from it. */
+    quiet_pass(20000u);
+    DEN_CHECK_EQ(s_event.pressed, 0u);
+    DEN_CHECK_EQ(s_event.down, 0u);
+
+    /* The real release clears the block... */
+    press(DEN_WHEEL_RAW_CENTRE, 0);
+    DEN_CHECK_EQ(s_event.down, 0u);
+
+    /* ...and a fresh press afterwards fires normally. */
+    press(DEN_WHEEL_RAW_CENTRE, 1);
+    DEN_CHECK_EQ(s_event.pressed, DEN_INPUT_BTN_CENTRE);
+    DEN_CHECK_EQ(s_event.down, DEN_INPUT_BTN_CENTRE);
+}
+
 static void test_a_tick_on_the_flipping_pass_is_dropped(void)
 {
     setup();
@@ -587,6 +657,8 @@ int main(void)
     test_no_momentum_and_the_ladder_expires();
     test_the_noise_floor_is_low();
     test_hold_blocks_everything();
+    test_a_button_released_under_hold_leaves_no_stale_block();
+    test_a_button_down_on_the_flip_pass_stays_blocked_until_release();
     test_a_tick_on_the_flipping_pass_is_dropped();
     test_rows_grow_the_same_way_up_the_list();
     test_the_ceiling_in_reverse();

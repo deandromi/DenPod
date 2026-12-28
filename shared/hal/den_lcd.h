@@ -167,9 +167,10 @@ den_err den_lcd_window(den_lcd *lcd, uint16_t x, uint16_t y,
  * den_lcd_push_poll() is the completion half, driven from the yield loop.
  * `done` means the source buffer is free. After a timeout or bus error the
  * driver disables the channel but keeps `push_pending` set until ACTIVE falls;
- * meanwhile poll returns DEN_OK with `done == 0`. The saved error is returned
- * together with `done == 1` only when the DMA can no longer read the buffer.
- * Callers must not reuse or overwrite the source while `push_pending` is set.
+ * meanwhile poll returns DEN_OK with `done == 0`. The drain is bounded by
+ * DEN_LCD_POLL_LIMIT polls: a controller that never drops ACTIVE force-retires
+ * and the saved error is returned with `done == 1`. Callers must not reuse or
+ * overwrite the source while `push_pending` is set.
  */
 den_err den_lcd_push_start(den_lcd *lcd, const void *pixels, uint32_t n_pixels);
 den_err den_lcd_push_poll(den_lcd *lcd, uint8_t *done);
