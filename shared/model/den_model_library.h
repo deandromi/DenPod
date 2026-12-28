@@ -266,12 +266,12 @@ struct den_model_library
  * and `cache`, which the caller initialised with den_index_cache_init. Both
  * are borrowed, not copied; `index` must be opened successfully before this
  * call, because this module reads no header or anchor table of its own. The
- * cache must be ready — its init accepted the two buffers and the slot count —
- * and this call refuses a null or unready one before it reads.
+ * cache must be initialized for this file. This call attaches it to the
+ * index for directory and hash reads.
  *
  * The header and the anchors are already decoded by den_index_open. On a v1.1
  * index this call takes the counts from that header and resolves the ladder
- * by binary search over the artist directory, filling no cache page; on a v1
+ * by a sequential walk over the cached artist directory; on a v1
  * index it computes the counts and ladder through the cache, as the note
  * above says. Returns
  * DEN_MODEL_LIBRARY_OK, or
@@ -311,10 +311,9 @@ int den_model_library_track(struct den_model_library *library,
  * terminator, and a capacity of zero is ARGUMENT: there is no string that fits
  * a buffer of no bytes, and that is a bad argument rather than a buffer too
  * small. Refused with ARGUMENT (null, or zero capacity), NO_TRACK, BUFFER when
- * the string is longer than a nonzero buffer, or INDEX_READ / INDEX_FORMAT; the
- * buffer is untouched on every refusal, because the length is checked before
- * the text is written. BUFFER is always this module's own length check, never
- * the index reading a buffer it was given.
+ * the string and terminator exceed the buffer or span more pages than the
+ * cache has slots, or INDEX_READ / INDEX_FORMAT. The output is untouched
+ * on every refusal. The exact resident limit is documented in den_index.h.
  */
 int den_model_library_path(struct den_model_library *library,
                            den_model_track track, char *buffer,
@@ -357,11 +356,8 @@ int den_model_library_album_name(struct den_model_library *library,
  * reading accessors: the cache is mutated by a read, and the index error is
  * recorded on failure.
  *
- * On such a read failure, when `capacity` >= 1, `out` is NUL-terminated
- * (`""`) before the error is returned, even if the cache had already copied
- * a partial prefix into it. `out` is left untouched only on an ARGUMENT
- * refusal — a null library, index, cache or `out`, a zero capacity, or a
- * range outside the text region — each checked before a byte is written.
+ * On a read failure the output bytes reserved for this field are zeroed
+ * through the terminator, leaving an empty string.
  */
 int den_model_library_text_display(struct den_model_library *library,
                                    uint32_t offset, uint32_t length,

@@ -262,6 +262,70 @@ static int test_the_ladder_clamps_letters_before_the_first_artist(void)
     return 0;
 }
 
+static int test_v11_ladder_walks_anchors_and_propagates_io(void)
+{
+    struct library_v11 fixture;
+    struct memory_file source = {0};
+    struct den_index index;
+    struct den_model_library vlib;
+    static uint8_t pages[4u * DEN_INDEX_PAGE_BYTES];
+    uint32_t tags[4];
+    struct den_index_cache page_cache;
+    uint32_t answer;
+
+    CHECK(library_v11_build_many_artists(&fixture, RECORDS) == 0);
+    source.bytes = fixture.bytes;
+    source.size = fixture.size;
+    CHECK_EQ(den_index_open(&index, memory_read, &source, source.size),
+             DEN_INDEX_OK);
+
+    /* A falls inside the first run, B and C both resolve to entry two,
+     * and all later letters clamp. The non-letter bucket sorts before A. */
+    uint8_t *anchors = fixture.bytes + index.header.anchors_offset;
+    memset(anchors, 0, DEN_INDEX_ANCHOR_COUNT * 8u);
+    store32(anchors, 9u);
+    store32(anchors + 4u, 1u);
+    store32(anchors + 8u, 11u);
+    store32(anchors + 16u, 20u);
+    store32(anchors + 20u, 1u);
+    for (uint32_t letter = 3u; letter < 26u; ++letter)
+        store32(anchors + letter * 8u, RECORDS);
+    store32(anchors + 26u * 8u + 4u, 9u);
+
+    CHECK_EQ(den_index_open(&index, memory_read, &source, source.size),
+             DEN_INDEX_OK);
+    CHECK_EQ(den_index_cache_init(&page_cache, pages, tags, 4u), DEN_INDEX_OK);
+    CHECK_EQ(den_model_library_open(&vlib, &index, &page_cache),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(vlib.counts.artists, 400u);
+    CHECK_EQ(den_model_library_letter_entry(&vlib, 'A', &answer),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(answer, 1u);
+    CHECK_EQ(den_model_library_letter_entry(&vlib, 'B', &answer),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(answer, 2u);
+    CHECK_EQ(den_model_library_letter_entry(&vlib, 'C', &answer),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(answer, 2u);
+    CHECK_EQ(den_model_library_letter_entry(&vlib, 'Z', &answer),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(answer, 399u);
+
+    den_index_cache_clear(&page_cache);
+    source.fail_offset = index.header.artist_dir_offset + DEN_INDEX_PAGE_BYTES;
+    source.fail_after = 1u;
+    vlib.counts.artists = 123u;
+    vlib.ladder[0] = 123u;
+    CHECK_EQ(den_model_library_open(&vlib, &index, &page_cache),
+             DEN_MODEL_LIBRARY_ERR_INDEX_READ);
+    CHECK_EQ(den_model_library_index_error(&vlib), DEN_INDEX_ERR_IO);
+    CHECK_EQ(vlib.counts.artists, 123u);
+    CHECK_EQ(vlib.ladder[0], 123u);
+
+    library_v11_free(&fixture);
+    return 0;
+}
+
 static int test_an_artists_albums_are_the_filtered_album_walk(void)
 {
     struct den_model_library_view artists;
@@ -481,15 +545,12 @@ static int test_v11_artist_album_count_and_at_past_128(void)
     uint32_t first = 0;
     uint32_t count = 0;
     uint32_t album_index = 0;
-    uint64_t misses;
 
     /* One album per artist, 400 of each: the artist-to-albums array is the
      * identity over artists, with album indices descending (the album order
      * runs 399 down to 0), so position 200 is artist 200's only album. */
     CHECK(library_v11_build_many_artists(&v11, RECORDS) == 0);
     CHECK(open_library_v11(&vlib, &v11, &local_file) == 0);
-
-    misses = vlib.cache->misses;
 
     CHECK_EQ(den_model_library_artist_album_count(&vlib, 200u, &first, &count),
              DEN_MODEL_LIBRARY_OK);
@@ -521,8 +582,13 @@ static int test_v11_artist_album_count_and_at_past_128(void)
     CHECK_EQ(album_index, 0u);
     CHECK_EQ(entry.id, 399u);
 
-    /* The finds filled no cache page. */
-    CHECK(vlib.cache->misses == misses);
+    uint64_t reads = vlib.index->counters.reads;
+    CHECK_EQ(den_model_library_artist_album_count(&vlib, 200u, &first, &count),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(den_model_library_artist_album_at(&vlib, first, &album_index,
+                                               &entry),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(vlib.index->counters.reads, reads);
 
     /* A miss writes the empty result at the insertion point: artist 400
      * sorts past every artist in the array. */
@@ -669,6 +735,8 @@ int main(void)
           test_the_ladder_starts_where_the_a_anchor_starts },
         { "the ladder clamps letters before the first artist",
           test_the_ladder_clamps_letters_before_the_first_artist },
+        { "v1.1 ladder walks anchors and propagates I/O failure",
+          test_v11_ladder_walks_anchors_and_propagates_io },
         { "an artist's albums are the filtered album walk",
           test_an_artists_albums_are_the_filtered_album_walk },
         { "an album entry is read once", test_an_album_entry_is_read_once },

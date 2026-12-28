@@ -534,21 +534,20 @@ static int count_kinds(struct den_model_library *library,
 }
 
 /*
- * The v1.1 counts and ladder, from the header den_index_open already decoded.
- * No cache page is filled: the counts are header fields, the anchors are the
- * in-memory table den_index_anchor reads, and the ladder's binary search
- * reads artist-directory entries through the file callback. The ladder
- * answer for a letter is the first artist entry whose run starts at or after
- * the letter's anchor — the same answer count_kinds gives: an anchor inside
- * a run answers the next entry, an empty bucket's anchor starts the next run,
- * and a letter past the last artist clamps to the last entry.
+ * The v1.1 counts come from the header. Merge the cached artist directory
+ * with the ordered A-Z anchors, keeping the first run starting at or after
+ * each anchor. An anchor inside a run resolves to the next run, and an
+ * anchor past the last run resolves to the last entry. The 27th anchor
+ * describes non-letters and has no ladder entry.
  */
 static int count_kinds_v11(struct den_model_library *library,
                            struct den_model_library_counts *counts,
                            uint32_t *ladder)
 {
     unsigned int format;
-    uint32_t letter;
+    uint32_t letter = 0u;
+    struct den_index_anchor anchor;
+    int rc;
 
     counts->tracks = library->index->header.records;
     counts->artists = library->index->header.artist_count;
@@ -556,35 +555,30 @@ static int count_kinds_v11(struct den_model_library *library,
     for (format = 0; format < DEN_MODEL_LIBRARY_FORMAT_COUNT; ++format)
         counts->formats[format] = library->index->header.format_counts[format];
 
-    for (letter = 0; letter < DEN_MODEL_LIBRARY_LADDER_LETTERS; ++letter)
+    rc = den_index_anchor(library->index, letter, &anchor);
+    if (rc != DEN_INDEX_OK)
+        return library_error(library, rc);
+
+    for (uint32_t pos = 0u; pos < counts->artists; ++pos)
     {
-        struct den_index_anchor anchor;
-        uint32_t lo = 0;
-        uint32_t hi = counts->artists;
-        int rc;
+        struct den_index_artist_dir dir;
 
-        rc = den_index_anchor(library->index, (unsigned int)letter, &anchor);
+        rc = den_index_artist_dir_read(library->index, pos, &dir);
         if (rc != DEN_INDEX_OK)
-            return library_error(library, rc);
+            return library_error_for_dir(library, rc);
 
-        while (lo < hi)
+        while (anchor.first <= dir.first)
         {
-            struct den_index_artist_dir dir;
-            uint32_t mid = lo + ((hi - lo) >> 1);
-
-            rc = den_index_artist_dir_read(library->index, mid, &dir);
+            ladder[letter] = pos;
+            if (++letter == DEN_MODEL_LIBRARY_LADDER_LETTERS)
+                return DEN_MODEL_LIBRARY_OK;
+            rc = den_index_anchor(library->index, letter, &anchor);
             if (rc != DEN_INDEX_OK)
-                return library_error_for_dir(library, rc);
-            if (dir.first < anchor.first)
-                lo = mid + 1u;
-            else
-                hi = mid;
+                return library_error(library, rc);
         }
-        ladder[letter] = lo >= counts->artists
-                             ? (counts->artists == 0u ? 0u
-                                                      : counts->artists - 1u)
-                             : lo;
     }
+    for (; letter < DEN_MODEL_LIBRARY_LADDER_LETTERS; ++letter)
+        ladder[letter] = counts->artists == 0u ? 0u : counts->artists - 1u;
     return DEN_MODEL_LIBRARY_OK;
 }
 
@@ -630,6 +624,7 @@ int den_model_library_open(struct den_model_library *library,
     library->index = index;
     library->cache = cache;
     library->index_error = DEN_INDEX_OK;
+    den_index_attach_cache(index, cache);
 
     rc = den_index_has_dirs(index) != 0
              ? count_kinds_v11(library, &counts, ladder)
@@ -720,7 +715,6 @@ static int text_for(struct den_model_library *library, den_model_track track,
 {
     struct den_index_record record;
     uint32_t offset;
-    size_t length = 0;
     int rc;
 
     if (library == NULL || buffer == NULL)
@@ -753,17 +747,10 @@ static int text_for(struct den_model_library *library, den_model_track track,
         break;
     }
 
-    /* Validate the complete field before classifying a small buffer. */
-    rc = den_index_text_length(library->index, library->cache, offset,
-                               SIZE_MAX, &length);
-    if (rc != DEN_INDEX_OK)
-        return library_error(library, rc);
-    if ((uint64_t)length + 1u > (uint64_t)capacity)
+    rc = den_index_text_complete(library->index, library->cache, offset,
+                                 buffer, capacity);
+    if (rc == DEN_INDEX_ERR_BUFFER)
         return DEN_MODEL_LIBRARY_ERR_BUFFER;
-
-    rc = den_index_cache_read(library->cache, library->index,
-                              library->index->header.text_offset + offset,
-                              buffer, length + 1u);
     if (rc != DEN_INDEX_OK)
         return library_error(library, rc);
     return DEN_MODEL_LIBRARY_OK;
@@ -839,11 +826,9 @@ int den_model_library_text_display(struct den_model_library *library,
                               (size_t)count);
     if (rc != DEN_INDEX_OK)
     {
-        /* The cache copies page by page, so a failed later page may already
-         * have left a partial prefix in `out`. `out` is non-null and
-         * `capacity` > 1 here (checked above), so empty it before refusing:
-         * a caller that ignores the error must not display half a string. */
-        out[0] = '\0';
+        /* Discard any bytes copied before the backing read failed. */
+        for (uint32_t i = 0u; i <= count; ++i)
+            out[i] = '\0';
         return library_error(library, rc);
     }
 

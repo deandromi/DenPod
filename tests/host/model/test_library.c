@@ -1096,6 +1096,67 @@ static int test_strict_text_validates_before_classifying_buffer(void)
     return 0;
 }
 
+static int test_text_larger_than_cache_leaves_output_untouched(void)
+{
+    struct den_model_library local_library;
+    struct index_fixture fixture;
+    struct memory_file source;
+    struct den_index_record record;
+    den_model_track track;
+    static char out[8u * DEN_INDEX_PAGE_BYTES + 2u];
+    static char unchanged[sizeof(out)];
+
+    CHECK_EQ(open_local(&local_library, &fixture, &source, RECORDS), 0);
+    struct den_index *index = local_library.index;
+    struct den_index_cache *local_cache = local_library.cache;
+    CHECK_EQ(den_index_record(index, local_cache, 0u, &record), DEN_INDEX_OK);
+    CHECK_EQ(den_model_library_reference(&local_library, 0u, &track),
+             DEN_MODEL_LIBRARY_OK);
+
+    uint64_t start = index->header.text_offset + record.title_offset;
+    size_t resident = local_cache->slots * DEN_INDEX_PAGE_BYTES -
+                      (size_t)(start & (DEN_INDEX_PAGE_BYTES - 1u));
+    CHECK(resident < sizeof(out));
+    CHECK(resident + 1u <= index->header.text_bytes - record.title_offset);
+    char *text = (char *)fixture.bytes + start;
+    memset(text, 'a', resident);
+    text[resident] = '\0'; /* NUL is the only byte on the extra page. */
+    memset(unchanged, 'x', sizeof(unchanged));
+    memcpy(out, unchanged, sizeof(out));
+
+    den_index_cache_clear(local_cache);
+    source.fail_offset = start + DEN_INDEX_PAGE_BYTES;
+    source.fail_after = 2u; /* the second visit would be in the old copy */
+    CHECK_EQ(den_index_text(index, local_cache, record.title_offset,
+                            out, sizeof(out)), DEN_INDEX_ERR_BUFFER);
+    CHECK_EQ(source.fail_seen, 1u);
+    CHECK_EQ(memcmp(out, unchanged, sizeof(out)), 0);
+
+    den_index_cache_clear(local_cache);
+    source.fail_seen = 0u;
+    CHECK_EQ(den_model_library_title(&local_library, track, out, sizeof(out)),
+             DEN_MODEL_LIBRARY_ERR_BUFFER);
+    CHECK_EQ(memcmp(out, unchanged, sizeof(out)), 0);
+
+    /* The largest resident field still fits. The backing I/O failure would
+     * now be during the length scan and must still leave the output alone. */
+    text[resident - 1u] = '\0';
+    den_index_cache_clear(local_cache);
+    source.fail_seen = 0u;
+    source.fail_after = 1u;
+    CHECK_EQ(den_model_library_title(&local_library, track, out, sizeof(out)),
+             DEN_MODEL_LIBRARY_ERR_INDEX_READ);
+    CHECK_EQ(memcmp(out, unchanged, sizeof(out)), 0);
+    source.fail_after = 0u;
+    CHECK_EQ(den_model_library_title(&local_library, track, out, sizeof(out)),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(memcmp(out, text, resident), 0);
+    CHECK_EQ(out[resident], 'x');
+
+    index_fixture_free(&fixture);
+    return 0;
+}
+
 static int test_display_text_fits_and_truncates_ascii(void)
 {
     struct den_index_record record;
@@ -1358,7 +1419,9 @@ static int test_display_text_read_failure_empties_the_output(void)
                                             buffer,
                                             (uint32_t)sizeof(buffer)),
              DEN_MODEL_LIBRARY_ERR_INDEX_READ);
-    CHECK_EQ(buffer[0], '\0');
+    for (size_t i = 0u; i < sizeof(text); ++i)
+        CHECK_EQ(buffer[i], '\0');
+    CHECK_EQ(buffer[sizeof(text)], 'x');
     CHECK_STR(buffer, "");
 
     /* The refusal poisons nothing: with the read working again, the same
@@ -1393,9 +1456,12 @@ static int test_v11_open_takes_counts_from_the_header(void)
     CHECK(open_library_v11(&vlib, &v11, &local_file) == 0);
     CHECK(den_index_has_dirs(vlib.index) != 0);
 
-    /* Zero cache pages filled, and exactly the header + anchors bypass reads
-     * den_index_open made: the counts came from the decoded header. */
-    CHECK(vlib.cache->misses == 0u);
+    /* The ladder brings in only the pages that contain artist-directory
+     * rows. Counts are header fields and do not read records or orders. */
+    uint64_t start = vlib.index->header.artist_dir_offset;
+    uint64_t last = start + vlib.index->header.artist_dir_bytes - 1u;
+    CHECK_EQ(vlib.cache->misses, (last >> DEN_INDEX_PAGE_SHIFT) -
+                                (start >> DEN_INDEX_PAGE_SHIFT) + 1u);
     CHECK_EQ(vlib.index->counters.bypass_reads, 2u);
 
     CHECK_EQ(den_model_library_counts(&vlib, &counts), DEN_MODEL_LIBRARY_OK);
@@ -1423,7 +1489,7 @@ static int test_v11_open_takes_counts_from_the_header(void)
     return 0;
 }
 
-static int test_v11_artist_and_album_at_are_direct(void)
+static int test_v11_artist_and_album_at_use_the_cache(void)
 {
     struct library_v11 v11;
     struct memory_file local_file;
@@ -1431,7 +1497,6 @@ static int test_v11_artist_and_album_at_are_direct(void)
     struct den_model_library_entry entry;
     struct den_model_library_track_info info;
     den_model_track expected;
-    uint64_t misses;
 
     /* 400 artists and 400 albums: indices past 128 are ordinary here, which
      * the shared fixture's 26 artists can never show. */
@@ -1441,8 +1506,6 @@ static int test_v11_artist_and_album_at_are_direct(void)
     CHECK(open_library_v11(&vlib, &v11, &local_file) == 0);
     CHECK_EQ(vlib.counts.artists, 400u);
     CHECK_EQ(vlib.counts.albums, 400u);
-
-    misses = vlib.cache->misses;
 
     CHECK_EQ(den_model_library_artist_at(&vlib, 129u, &entry),
              DEN_MODEL_LIBRARY_OK);
@@ -1491,14 +1554,15 @@ static int test_v11_artist_and_album_at_are_direct(void)
     CHECK_EQ(info.album_id, 270u);
     CHECK_EQ(info.artist_id, 270u);
 
-    /* Direct means direct: snapshot after the track() calls above (which do
-     * read through the cache), then two more direct reads fill nothing. */
-    misses = vlib.cache->misses;
+    /* Repeat an artist and album row and check that neither reaches disk. */
+    CHECK_EQ(den_model_library_album_at(&vlib, 399u, &entry),
+             DEN_MODEL_LIBRARY_OK);
+    uint64_t reads = vlib.index->counters.reads;
     CHECK_EQ(den_model_library_artist_at(&vlib, 399u, &entry),
              DEN_MODEL_LIBRARY_OK);
     CHECK_EQ(den_model_library_album_at(&vlib, 399u, &entry),
              DEN_MODEL_LIBRARY_OK);
-    CHECK(vlib.cache->misses == misses);
+    CHECK_EQ(vlib.index->counters.reads, reads);
 
     /* Past the end is RANGE and writes nothing; nulls are ARGUMENT. */
     entry.id = 0xabcdefu;
@@ -1548,10 +1612,7 @@ static int test_v11_malformed_directory_rows_are_refused(void)
     CHECK(library_v11_build(&v11, RECORDS, 0u) == 0);
     CHECK(open_library_v11(&vlib, &v11, &local_file) == 0);
 
-    /* The regions the builder appended after the legacy bytes, so a row can
-     * be patched where the reader will fetch it. Directory reads go through
-     * the file callback and not the cache, so a patch made after the open is
-     * what the next call reads. */
+    /* Clear the cache after each fixture edit so the reader sees the change. */
     artist_dir = (uint64_t)v11.legacy.size;
     album_dir = artist_dir + (uint64_t)v11.artists * DEN_INDEX_ARTIST_DIR_BYTES;
     artist_albums = album_dir + (uint64_t)v11.albums * DEN_INDEX_ALBUM_DIR_BYTES;
@@ -1567,6 +1628,7 @@ static int test_v11_malformed_directory_rows_are_refused(void)
      * entry is untouched. */
     store32(v11.bytes + album_dir, RECORDS - 1u);  /* first */
     store32(v11.bytes + album_dir + 4u, 2u);       /* tracks */
+    den_index_cache_clear(vlib.cache);
     entry.id = 0xabcdefu;
     CHECK_EQ(den_model_library_album_at(&vlib, 0u, &entry),
              DEN_MODEL_LIBRARY_ERR_INDEX_FORMAT);
@@ -1579,6 +1641,7 @@ static int test_v11_malformed_directory_rows_are_refused(void)
     row = album_dir + (uint64_t)DEN_INDEX_ALBUM_DIR_BYTES;
     store32(v11.bytes + row, 0xfffffff0u);         /* first */
     store32(v11.bytes + row + 4u, 0x20u);          /* tracks */
+    den_index_cache_clear(vlib.cache);
     CHECK_EQ(den_model_library_album_at(&vlib, 1u, &entry),
              DEN_MODEL_LIBRARY_ERR_INDEX_FORMAT);
     CHECK_EQ(entry.id, 0xabcdefu);
@@ -1587,6 +1650,7 @@ static int test_v11_malformed_directory_rows_are_refused(void)
      * locked in beside the new one. */
     row = album_dir + 2u * (uint64_t)DEN_INDEX_ALBUM_DIR_BYTES;
     store32(v11.bytes + row + 16u, RECORDS);       /* first_record */
+    den_index_cache_clear(vlib.cache);
     CHECK_EQ(den_model_library_album_at(&vlib, 2u, &entry),
              DEN_MODEL_LIBRARY_ERR_INDEX_FORMAT);
     CHECK_EQ(entry.id, 0xabcdefu);
@@ -1594,6 +1658,7 @@ static int test_v11_malformed_directory_rows_are_refused(void)
     /* The artist directory answers through the same check. */
     store32(v11.bytes + artist_dir, RECORDS);      /* first */
     store32(v11.bytes + artist_dir + 4u, 1u);      /* tracks */
+    den_index_cache_clear(vlib.cache);
     CHECK_EQ(den_model_library_artist_at(&vlib, 0u, &entry),
              DEN_MODEL_LIBRARY_ERR_INDEX_FORMAT);
     CHECK_EQ(entry.id, 0xabcdefu);
@@ -1605,6 +1670,7 @@ static int test_v11_malformed_directory_rows_are_refused(void)
     row = album_dir + (uint64_t)linked_album * DEN_INDEX_ALBUM_DIR_BYTES;
     store32(v11.bytes + row, RECORDS);             /* first */
     store32(v11.bytes + row + 4u, 1u);             /* tracks */
+    den_index_cache_clear(vlib.cache);
     CHECK_EQ(den_model_library_artist_album_at(&vlib, 0u, &album_index,
                                                &entry),
              DEN_MODEL_LIBRARY_ERR_INDEX_FORMAT);
@@ -1623,7 +1689,6 @@ static int test_find_by_hash_on_v11_and_v1(void)
     struct den_model_library vlib;
     den_model_track track;
     den_model_track expected;
-    uint64_t misses;
     size_t i;
 
     CHECK(ensure_library() == 0);
@@ -1645,11 +1710,10 @@ static int test_find_by_hash_on_v11_and_v1(void)
              DEN_MODEL_LIBRARY_ERR_RANGE);
     CHECK_EQ(track, (den_model_track)77u);
 
-    /* The v1.1 path: the sorted hash index, no cache page filled. */
+    /* The v1.1 path probes the sorted hash index through its attached cache. */
     CHECK(library_v11_build(&v11, RECORDS, 0u) == 0);
     CHECK(open_library_v11(&vlib, &v11, &local_file) == 0);
 
-    misses = vlib.cache->misses;
     for (i = 0; i < sizeof(hits) / sizeof(hits[0]); ++i)
     {
         CHECK_EQ(den_model_library_find_by_hash(
@@ -1659,7 +1723,12 @@ static int test_find_by_hash_on_v11_and_v1(void)
                  DEN_MODEL_LIBRARY_OK);
         CHECK_EQ(track, expected);
     }
-    CHECK(vlib.cache->misses == misses);
+    CHECK_EQ(den_model_library_find_by_hash(&vlib, 0x100001000ull, &track),
+             DEN_MODEL_LIBRARY_OK);
+    uint64_t reads = vlib.index->counters.reads;
+    CHECK_EQ(den_model_library_find_by_hash(&vlib, 0x100001000ull, &track),
+             DEN_MODEL_LIBRARY_OK);
+    CHECK_EQ(vlib.index->counters.reads, reads);
 
     track = (den_model_track)77u;
     CHECK_EQ(den_model_library_find_by_hash(&vlib, 0xdeadbeefcafebabeull,
@@ -1738,6 +1807,8 @@ int main(void)
     static const struct den_test_case cases[] = {
         { "strict text preserves malformed and buffer refusals",
           test_strict_text_validates_before_classifying_buffer },
+        { "a string larger than the cache leaves the output untouched",
+          test_text_larger_than_cache_leaves_output_untouched },
         { "open counts the kinds", test_open_counts_the_kinds },
         { "the artist list is the display-name order",
           test_the_artist_list_is_the_display_name_order },
@@ -1785,8 +1856,8 @@ int main(void)
           test_display_text_read_failure_empties_the_output },
         { "v1.1 open takes counts from the header",
           test_v11_open_takes_counts_from_the_header },
-        { "v1.1 artist and album at are direct",
-          test_v11_artist_and_album_at_are_direct },
+        { "v1.1 artist and album at use the cache",
+          test_v11_artist_and_album_at_use_the_cache },
         { "v1.1 malformed directory rows are refused",
           test_v11_malformed_directory_rows_are_refused },
         { "find by hash on v1.1 and v1", test_find_by_hash_on_v11_and_v1 },
