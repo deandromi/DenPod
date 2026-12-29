@@ -1,7 +1,7 @@
 # DenPod — the design of a new bootloader and firmware for the iPod Classic 6G
 
 > Status: complete. §0 to §16 written and settled, §17 and both appendices rejected and recorded as such. Every lane is built and tested; iPod Classic 6G hardware run recorded in §14.6 (§14.5).
-> Revision: 87 · 1eff051 · 2026-12-26
+> Revision: 88 · ec7cc53 · 2026-12-29
 > This file becomes `DenPod.md` at the root of the new repository.
 
 ---
@@ -3686,6 +3686,12 @@ Physical frame pacing, audio headroom and power draw remain unmeasured.
 Revision 78 host build with `make firmware-image` and GCC 9.5.0 produced
 624,672 bytes. Physical display timing and power draw remain unknown.
 
+Host evidence for revision 88 from `make -f mk/firmware.mk firmware-sim && make test && make checks`, `measure_library_scale`, `measure_index_io` and `tools/fuzz/run_fuzz.py` with GCC 9.5.0 for device images and the host compiler for fixtures (`tested`, not `run` on hardware):
+- **Images & budgets:** reproducible bootloader `68,360` bytes (`sha256 4f81f1f39b09ccbab943f73bd09a749cf8ee5776cec85c2a9e3ba4b091f79f94`, stack lower bound `5,488 / 16,384` B, `33.5%`); reproducible firmware `744,704` bytes (`sha256 649ae56186c5c49449bd0a4806335bb50f364f7734704913288e5b7afa48b779`, `firmware.elf` `924,352` B <= `8,388,608` B, stack lower bound `10,148 / 65,536` B, `15.5%`); zero warnings and zero float/divide/allocator symbols across all device objects; `gates: 0 known, 0 new`; `38/38` gallery frames byte-identical; QEMU ARM926EJ-S PASS (`15/15` subsystems + strict alignment trap).
+- **200,000-track scale (`measure_library_scale`, 33.95 MiB index, 3 runs):** `open_index` `122–177` µs (Rev 77: `415` µs, `2.3–3.4×` faster), `173` callback reads (`701,144` bytes; Rev 77: `537` reads, `3.1×` fewer; `5,474` cache hits / `171` misses), `sizeof(den_library_bridge)` `4,991,408` bytes, slowest of `132` browse passes `167–214` µs (`53–55` µs average; Rev 77: `474` µs, `2.2–2.8×` faster). `measure_index_io` (10,000 tracks): open + A–Z ladder `6` reads / `34` sectors, 32-row window `3` reads / `24` sectors, 120-hash batch merge `5` reads / `39` sectors.
+- **ASan+UBSan fuzz campaign (`15` targets, `100,000 × 3` seeds = `4,500,000` iterations):** added `settings` (`DNST`), `dnmc` (`DNMC`), and `lyrics` (`LRC` + UTF-8 wrapping); two pre-existing signed-overflow UBSan findings in `den_flac.c` and `den_mp3.c` were fixed with unsigned wrapping, verified bit-exact across all corpora, and re-fuzzed (`600,000` additional iterations, `0` crashes / `0` UBSan across all `15/15` targets).
+- **Host & companion suites:** `257` UI cases (`22` suites incl. Solitaire, Minesweeper, Othello, Snake, Connect Four, Tetris, Cover Memory — 12 games total), `121` audio cases (incl. integer Q16.16 playback speed), `332+` firmware cases (`16` suites incl. all `31` screens in `full_screen_pass`), `1,506` Swift tests (`997` Companion + `509` App, `0` failures, `0` skips incl. `10/10` `SimulatorBridgeTests`, `0` warnings).
+
 Host evidence for revision 77 from `make -j5 -f mk/firmware.mk firmware-sim firmware-image firmware-measure`
 with GCC 9.5.0 for the image and the host compiler for the fixture. The image
 was 608,312 bytes. The 200,000-track fixture opened in 415 µs with 537 reads
@@ -3733,6 +3739,8 @@ which items those are.** At this moment:
 | End-to-end DFU bootloader flash via `DenPod.app` bundled `mks5lboot --bl-inst` on a physical 6G/7G (`0x05AC:0x1223`) | §7.8, §10.2, `tools/mks5lboot/`, `companion/Sources/DenPodHelper/PrivilegedCommand.swift` |
 | S5L8702 3-tier CPU/voltage scaling (216/108/54 MHz at 1.1V/1.0V), Timer F/VIC0 WFI idle, panel sleep, and PMU `GOSTDBY` current draw across a 7-day (14 h playback + 154 h standby) battery run | §6.9, §11.7, `shared/board/6g/den_board_6g.c`, `firmware/den_app.c` |
 | 32 MiB DRAM prefetch ring (4 MiB low / 28 MiB high), 16-segment gapless lookahead, 4,096-frame I2S DMA, and ATA `STANDBY IMMEDIATE` (`0xE0`) spin-up latency without audio underrun on spinning HDD and flash-modded 6G/7G | §11.7, §11.11, `firmware/den_playback_bridge.c`, `firmware/den_storage.c` |
+| Adjustable 6-level volume limit (`Off/80%/60%/70%/85%/90%`), 32–36 ms integer clickless pause/resume/skip ramps, and Q16.16 integer playback speed (`0.85×–1.5×`) audible quality and clock accuracy on real DAC output | §11.5, §11.10, `shared/services/audio/den_audio_speed.c`, `firmware/den_playback_audio.c` |
+| On-the-Go playlist persistence (`DEN_PREFS_TYPE_OTG = 10`) across power cycles and round-trip import into `DenPod.app` as Playlist/Mixtape, plus Solitaire, Minesweeper, Othello, Snake, Connect Four, Tetris and Album Cover Memory playability, timer ticks, library cover deck binding and save persistence on physical hardware | §4.1, §9.5, `firmware/den_prefs_otg.c`, `shared/ui/den_ui_solitaire.c`, `shared/ui/den_ui_minesweeper.c`, `shared/ui/den_ui_othello.c`, `shared/ui/den_ui_snake.c`, `shared/ui/den_ui_connect4.c`, `shared/ui/den_ui_tetris.c`, `shared/ui/den_ui_memory.c` |
 | Index v1.1 (`DEN_INDEX_HEADER_FLAG_DIRS`) 200,000-track open latency, 4 MiB 4-way cache hit rate, and sliding-window scrolling throughput on physical hardware | §9.1, §10.9, `shared/formats/index/den_index.c`, `firmware/den_library_bridge.c` |
 | The chosen 500 ms Service Mode Centre hold, 100 ms ADC deadline and independent 20,000-poll backstop, including real PMU error and release behaviour; none is a hardware measurement | §8.6, §10.9, `bootloader/den_boot_service.c`, `shared/board/6g/den_board_6g.c` |
 | SM1 gate 4's identity and the MMU table's residency before any gate-off, the I2C read STOP-versus-repeated-start requirement, and `den_hw_wait_us` calibration with the pinned compiler on device | §10.6, §12.3, `shared/hal/den_clock.h`, `shared/hal/den_i2c.c`, `shared/hal/den_hw_device.c` |

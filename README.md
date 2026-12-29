@@ -11,7 +11,7 @@ A bootloader, firmware, and macOS companion app for the iPod Classic (6th genera
 
 ## Introduction
 
-DenPod is as of the 14th of december 2026 a close to finished operating system for the iPod Classic 6th and 7th generation, with a working sleek and minimal companion app for MacOS 26 and up. The current version as of the 14th of december 2026, DenPod 0.1. This release contains an excellent foundation for all future works that will be done on DenPod, and also is a pleasant introduction to DenPod for the average iPod user. Installation of this version is at the moment pretty easy, the companion app includes the latest version of both the DFU flasher and the firmware package, which are installed with guidance and your supervision.
+DenPod is an operating system for the iPod Classic 6th and 7th generation, paired with a sleek, minimal macOS companion app for macOS 26 and up. The latest published release is **DenPod 0.2**, built as a clean, reliable foundation for daily listening and ongoing development. Installation is guided and supervised inside `DenPod.app`, which bundles the DFU flasher and firmware images, with full terminal scripts available as a manual fallback.
 
 ### Another firmware/bootloader, why should I choose this one over the one I saw yesterday and the day before that on reddit?
 
@@ -27,20 +27,20 @@ This header is for a list that continues to grow for facts about DenPod. In the 
 - Consistent UI everywhere (finished and tested (unified DenPod museum design across the iPod and the macOS companion app, Beside cover and Sleeve layouts, Studio/Playhead/Waveform progress bars, animated turntable beside lyrics))
 - Wide range of supported audio codecs (finished and tested (currently supported: FLAC, ALAC, WAV, AIFF, MP3 & AAC-LC, including 32/44.1/48 kHz and gapless playback))
 - Complete anti-corruption prevention against loss of **Music** files (finished and tested)
-- Bit-perfect audio (technically finished, ReplayGain & 10-band EQ included, bit-exact hardware output measurement still pending)
-- Built to sustain a giant library of music (finished and tested (chunked index text decoding, sorted-merge batch hash lookups, fast v1.1 index writer and cached disk playlist windows))
-- Safer updates and repairs (finished and tested (dual-slot A/B firmware updates, signing-key verification before flashing, confirmed-slot protection and verified file repair))
+- Bit-perfect audio (technically finished, ReplayGain, 10-band EQ, 6-level safe volume limit, clickless pause/resume/skip ramps and integer playback speed `0.85×–1.5×` included; bit-exact hardware output measurement still pending)
+- Built to sustain a giant library of music (finished and tested (page-cached v1.1 index directories and hash lookups, single-pass letter ladder, chunked index text decoding, fast v1.1 index writer and cached disk playlist windows; 200,000-track fixture opens in ~0.15 ms on host))
+- Safer updates and repairs (finished and tested (dual-slot A/B firmware updates, signing-key verification before flashing, confirmed-slot protection, verified file repair and ASan/UBSan-fuzzed C99 parsers))
 - No user facing annoyances (finished, always kept measure with during development)
 - True shuffling (finished and tested (smart shuffle following logical queue order))
 - Quick repair options (finished and tested)
-- Fun games designed for the wheel (finished and tested (current games: Sudoku, 2048, Chess, Needle Drop & Music Timeline, all with saved progress and round history/replays))
+- Fun games designed for the wheel (finished and tested (current games: 2048, Sudoku, Needle Drop, Chess, Music Timeline, Solitaire, Minesweeper, Othello, Snake, Connect Four, Tetris & Album Cover Memory, all with saved progress and round history/replays))
 - More media kinds (finished (current media kinds include: Music, Podcasts, Audiobooks & games))
 - Podcast/audiobooks feed watching (finished and tested (companion podcast persistence, refresh-all, OPML import/export and on-demand bulk episode downloads))
-- Offline Sonic DNA & Mood Compass (finished and tested (8-band acoustic fingerprint, Find Similar on the iPod and Mac, and an 8-direction integer-only Mood Compass))
+- Offline Sonic DNA & Mood Compass (finished and tested (8-band acoustic fingerprint, pause/resume batch Sonic DNA & loudness analyzer with CPU budgets, Find Similar on the iPod and Mac, and an 8-direction integer-only Mood Compass))
 - Seekable timed lyrics & full-text lyric search (finished and tested (scroll timed lyrics beside the turntable on the iPod to jump to any line, search lyric phrases anywhere in the Mac app))
-- Focused listening modes on the iPod (finished and tested (Blind Listening, Album Premiere, One Perfect Hour, three persistent Listening Rooms, Memory Pins & Personal Liner Notes))
-- Companion Discover & Studio workspace (finished and tested (Musical Journey, Mastering Vault A/B alignment, Intelligent Transitions, Mixtape Studio, read-only Library Archaeology, Musical X-Ray credits, Digital Box Sets, Library Time Capsule & offline DenPod Radio))
-- Calm daily library & sync tools on macOS (finished and tested (Find Everywhere with ⌘F, persistent search/sort/filter, one-click Sync Preview, visible sync & lyric warnings, and an actionable flat Storage & Device Health ledger))
+- Focused listening modes on the iPod (finished and tested (Blind Listening, Album Premiere, One Perfect Hour, three persistent Listening Rooms, Quick Memory Pins via Play-hold, On-the-Go playlist sync & Personal Liner Notes))
+- Companion Discover & Studio workspace (finished and tested (Musical Journey, live loudness-matched A/B Mastering Vault, Intelligent Transitions with live join preview, Mixtape Studio & Time Capsule with portable Archive & PDF Booklet export, read-only Library Archaeology with 1-click safe metadata repair, Musical X-Ray credits, Digital Box Sets & live offline DenPod Radio))
+- Calm daily library & sync tools on macOS (finished and tested (Find Everywhere with ⌘F, lossless in-place Tag & Cover Editor, optional Manual/Automatic Watch Folder inbox, built-in live iPod Simulator, one-click Sync Preview, visible sync & lyric warnings, and an actionable flat Storage & Device Health ledger))
 
 ## Installation
 
