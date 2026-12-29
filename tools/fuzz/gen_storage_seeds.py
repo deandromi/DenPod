@@ -5,7 +5,7 @@
 Writes one directory per fuzz target under <out_dir> (default
 build/tools/fuzz/seeds):
 
-    hfs/  hfs_btree/  index/  state_log/  msc/
+    hfs/  hfs_btree/  index/  state_log/  msc/  settings/  dnmc/  lyrics/
 
 Nothing here shells out: every seed is assembled from bytes, so the same
 <out_dir> always receives the same files and the generator works on any host
@@ -30,6 +30,15 @@ instead of in a field the reader refuses at the first check:
              state copies.
   msc        five 31-byte CBWs: INQUIRY, TEST UNIT READY, READ CAPACITY(10),
              REQUEST SENSE and READ(10).
+  settings   a valid 64-byte DNST settings image (magic, version, in-range
+             fields, correct CRC-32C) and one with a valid envelope but
+             out-of-range field bytes.
+  dnmc       a valid DNMC mood compass file (header, three entries, trailing
+             CRC) and one whose entries carry out-of-range axis values and
+             non-zero reserved bytes.
+  lyrics     a valid LRC file (BOM, metadata tags, multi-tag lines, UTF-8
+             text) and a hostile one (malformed tags, embedded NULs,
+             over-long lines, invalid UTF-8).
 
 Usage: gen_storage_seeds.py [out_dir]
 """
@@ -679,6 +688,140 @@ def msc_seed():
     ])
 
 
+# --- settings.bin, mood compass and LRC lyrics -----------------------------
+
+DNST_MAGIC = 0x54534E44  # "DNST" little-endian
+DNMC_MAGIC = 0x434D4E44  # "DNMC" little-endian
+
+
+def settings_bin_seed():
+    """A valid 64-byte DNST settings image: magic, version 1, in-range
+    fields, EQ custom active with clamped bands, and a correct CRC-32C."""
+    buf = bytearray(64)
+    put32le(buf, 0, DNST_MAGIC)
+    put16le(buf, 4, 1)              # version
+    put16le(buf, 6, 0x0001)         # flags: EQ custom active
+    buf[8] = 2                      # accent (0..4)
+    buf[9] = 3                      # backlight index (0..4)
+    buf[10] = 1                     # shuffle (0..1)
+    buf[11] = 2                     # repeat (0..2)
+    buf[12] = 1                     # volume limit (0..1)
+    buf[13] = 4                     # eq preset (0..6)
+    buf[14] = 160                   # volume 0..255
+    buf[15] = 1                     # album view list (0..1)
+    buf[16] = 1                     # show format (0..1)
+    buf[17] = 2                     # replaygain mode (0..2)
+    buf[18] = 0xF4                  # EQ band 0: -12 dB
+    buf[19] = 0x08                  # EQ band 1: +8 dB
+    buf[20] = 0x00                  # EQ band 2: 0 dB
+    buf[21] = 0x0C                  # EQ band 3: +12 dB
+    buf[22] = 0x80                  # EQ band 4: -128 -> clamps to -12
+    buf[23] = 3                     # brightness (0..4)
+    put64le(buf, 24, 1700000000)    # updated_unix_s
+    buf[32] = 30                    # sleep timer minutes (valid set)
+    buf[33] = 1                     # battery always visible
+    buf[34] = 1                     # player layout (0..1)
+    buf[35] = 2                     # progress style (0..2)
+    put32le(buf, 60, crc32c(bytes(buf[0:60])))
+    return bytes(buf)
+
+
+def settings_bin_bad_fields_seed():
+    """A DNST image with a valid envelope but out-of-range field bytes, so
+    the decoder's per-field refusal path is exercised from the corpus."""
+    buf = bytearray(64)
+    put32le(buf, 0, DNST_MAGIC)
+    put16le(buf, 4, 1)
+    buf[8] = 0xFF                   # accent > 4: refused
+    buf[9] = 0xFF                   # backlight > 4
+    buf[13] = 0xFF                  # eq preset > 6
+    buf[32] = 7                     # sleep timer not in the offered set
+    put32le(buf, 60, crc32c(bytes(buf[0:60])))
+    return bytes(buf)
+
+
+def dnmc_entry(hash_lo, hash_hi, valence, arousal):
+    """One 12-byte DNMC entry: uint64 hash, int8 valence, int8 arousal,
+    two reserved zero bytes."""
+    entry = bytearray(12)
+    put32le(entry, 0, hash_lo)
+    put32le(entry, 4, hash_hi)
+    entry[8] = valence & 0xFF
+    entry[9] = arousal & 0xFF
+    return bytes(entry)
+
+
+def dnmc_seed():
+    """A valid DNMC mood compass file: header, 3 entries, trailing CRC."""
+    entries = b"".join([
+        dnmc_entry(0x11111111, 0x22222222, 50, -30),   # val=50, ar=-30
+        dnmc_entry(0x33333333, 0x44444444, 0, 0),      # neutral
+        dnmc_entry(0x55555555, 0x66666666, 0x9C, 0x64),  # -100, +100
+    ])
+    header = bytearray(12)
+    put32le(header, 0, DNMC_MAGIC)
+    put32le(header, 4, 1)             # version
+    put32le(header, 8, 3)             # entry count
+    body = bytes(header) + entries
+    crc = crc32c(body)
+    return body + le32(crc)
+
+
+def dnmc_bad_entry_seed():
+    """A DNMC file whose second entry has an out-of-range valence and a
+    non-zero reserved byte: the parser must refuse the whole table."""
+    entries = b"".join([
+        dnmc_entry(0x11111111, 0x22222222, 50, 50),
+        dnmc_entry(0x33333333, 0x44444444, 0x7F, 0),   # 127 > 100: refused
+        b"\x00" * 8 + bytes([0, 0, 0xFF, 0x00]),       # reserved byte set
+    ])
+    header = bytearray(12)
+    put32le(header, 0, DNMC_MAGIC)
+    put32le(header, 4, 1)
+    put32le(header, 8, 3)
+    body = bytes(header) + entries
+    return body + le32(crc32c(body))
+
+
+def lrc_seed():
+    """A valid LRC file: BOM, metadata tags, multi-tag lines, CRLF and LF
+    endings, UTF-8 text with a combining mark and an emoji."""
+    lines = [
+        b"\xef\xbb\xbf[ar:DenPod]",
+        b"[ti:Test Song]",
+        b"[al:Test Album]",
+        b"[00:01.00]First line",
+        b"[00:05.50][00:09.25]Repeated chorus",
+        b"[00:12.000]Fraction with three digits",
+        b"[01:23.45]Caf\xc3\xa9 na\xcc\x81ive \xf0\x9f\x8e\xb5",
+        b"[02:00.00]  trimmed whitespace  ",
+        b"no timestamp line",
+        b"[99:59.99]Last line",
+    ]
+    return b"\r\n".join(lines[:5]) + b"\n" + b"\r\n".join(lines[5:])
+
+
+def lrc_hostile_seed():
+    """An LRC file with malformed tags, embedded NULs, over-long lines and
+    more tags per line than the parser accepts."""
+    parts = [
+        b"[00:00.00][00:01.00][00:02.00][00:03.00][00:04.00]five tags",
+        b"[xx:yy.zz]bad tag",
+        b"[00:60.00]seconds overflow",
+        b"[99999999:99999999.99999999]huge numbers",
+        b"[00:00.00]embedded\x00nul",
+        b"[00:00.00]" + b"A" * 200,  # over-long line
+        b"[00:00.00]\xff\xfeinvalid utf-8",
+        b"[00:00.00]trailing tag with no text",
+        b"[00:00.00]",
+        b"[]",
+        b"[",
+        b"[00:",
+        b"\xef\xbb\xbf[00:10.00]after bom",
+    ]
+    return b"\n".join(parts)
+
+
 # --- main -----------------------------------------------------------------
 
 GROUPS = (
@@ -696,6 +839,18 @@ GROUPS = (
         "records_sector.bin": records_seed(),
     }),
     ("msc", lambda: {"valid_cbws.bin": msc_seed()}),
+    ("settings", lambda: {
+        "valid_settings.bin": settings_bin_seed(),
+        "bad_fields.bin": settings_bin_bad_fields_seed(),
+    }),
+    ("dnmc", lambda: {
+        "valid_mood.bin": dnmc_seed(),
+        "bad_entry.bin": dnmc_bad_entry_seed(),
+    }),
+    ("lyrics", lambda: {
+        "valid_lyrics.lrc": lrc_seed(),
+        "hostile_lyrics.lrc": lrc_hostile_seed(),
+    }),
 )
 
 

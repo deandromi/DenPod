@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""test_fuzz.py -- the twelve fuzz targets, both seed generators, the driver's
+"""test_fuzz.py -- the fifteen fuzz targets, both seed generators, the driver's
 dictionary and a multi-seed campaign.
 
 The claims, each proved in both directions where a direction exists:
 
   1. every target compiles under the exact ASan+UBSan flags and survives a
      short mutation run against its generated corpus, `hfs_btree` included;
-  2. the two generators fill all twelve corpus directories with non-empty
+  2. the two generators fill all fifteen corpus directories with non-empty
      seeds -- a corpus that is silently empty would make (1) a green run that
      fuzzed nothing -- and the B-tree corpus really contains the crafted
      states (a cyclic leaf chain, an invalid offset table);
@@ -117,8 +117,8 @@ class FuzzTargets(unittest.TestCase):
     def tearDownClass(cls):
         cls.scratch.cleanup()
 
-    def test_all_twelve_targets_build_and_survive_a_smoke_run(self):
-        self.assertEqual(12, len(run_fuzz.TARGET_NAMES))
+    def test_all_fifteen_targets_build_and_survive_a_smoke_run(self):
+        self.assertEqual(15, len(run_fuzz.TARGET_NAMES))
         self.assertIn("hfs_btree", run_fuzz.TARGET_NAMES)
         self.assertEqual(run_fuzz.TARGET_NAMES, list(self.binaries))
         results = run_fuzz.run_targets(

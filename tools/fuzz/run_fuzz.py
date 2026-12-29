@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""run_fuzz.py -- build and run the twelve DenPod fuzz targets.
+"""run_fuzz.py -- build and run the fifteen DenPod fuzz targets.
 
 Every target is one harness from tools/fuzz linked with den_fuzz_main.c and
 the few sources it drives, compiled by clang with AddressSanitizer and
 UndefinedBehaviorSanitizer and run against a deterministic seed corpus:
 
     wav aiff flac alac m4a mp3 aac hfs hfs_btree index state_log msc
+    settings dnmc lyrics
 
-    python3 tools/fuzz/run_fuzz.py                  all twelve, 500 iterations
+    python3 tools/fuzz/run_fuzz.py                  all fifteen, 500 iterations
     python3 tools/fuzz/run_fuzz.py --target hfs --iters 100
     python3 tools/fuzz/run_fuzz.py --seeds 1,2,3 --jobs 4
     python3 tools/fuzz/run_fuzz.py --build-only
@@ -55,10 +56,21 @@ CFLAGS = [
     "-fsanitize=address,undefined",
     "-fno-omit-frame-pointer",
     "-fno-sanitize-recover=all",
+    "-ffunction-sections",
+    "-fdata-sections",
     "-Wall",
     "-Wextra",
     "-Werror",
 ]
+
+# The linker's dead-strip flag: unreferenced functions (and the undefined
+# symbols only they reference) are dropped, so a harness links only the
+# sources it actually drives without stubbing half the firmware. macOS ld
+# spells it -dead_strip; GNU ld spells it --gc-sections.
+if sys.platform == "darwin":
+    LDFLAGS = ["-Wl,-dead_strip"]
+else:
+    LDFLAGS = ["-Wl,--gc-sections"]
 
 AUDIO = "shared/formats/decoders"
 HFS = "shared/formats/hfsplus"
@@ -66,6 +78,22 @@ INDEX = "shared/formats/index"
 STATE = "shared/services/state"
 STORAGE = "shared/services/storage"
 CORE = "shared/core"
+FIRMWARE = "firmware"
+MODEL = "shared/model"
+UI = "shared/ui"
+HAL = "shared/hal"
+BOARD_6G = "shared/board/6g"
+DISPLAY = "shared/services/display"
+INPUT = "shared/services/input"
+
+# The den_library_bridge.h include chain: the bridge composes the index, the
+# HFS+ filesystem, the model library and the app's screens, so a harness that
+# drives any den_library_*.c module needs every directory those headers live
+# in. The harness dead-strips what it does not call.
+BRIDGE_INCLUDES = [
+    FIRMWARE, CORE, STORAGE, STATE, HFS, INDEX, MODEL, UI, HAL, BOARD_6G,
+    DISPLAY, INPUT,
+]
 
 HFS_SOURCES = [
     f"{HFS}/den_hfs_volume.c",
@@ -97,7 +125,7 @@ class Target:
 
 
 # The order is the order the targets are reported in: the seven decoders,
-# then the five storage readers.
+# then the five storage readers, then the three firmware parser targets.
 TARGETS = {
     "wav": Target([f"{AUDIO}/den_wav.c", f"{AUDIO}/den_pcm.c"], [AUDIO]),
     "aiff": Target([f"{AUDIO}/den_aiff.c", f"{AUDIO}/den_pcm.c"], [AUDIO]),
@@ -118,6 +146,16 @@ TARGETS = {
                          f"{STATE}/den_boot_info.c"], [STATE]),
     "msc": Target([f"{STORAGE}/den_msc.c", f"{STORAGE}/den_block.c"],
                   [STORAGE, CORE]),
+    "settings": Target([f"{FIRMWARE}/den_prefs_import.c",
+                        f"{FIRMWARE}/den_prefs.c",
+                        f"{STATE}/den_crc32c.c"],
+                       [FIRMWARE, CORE, STATE, STORAGE]),
+    "dnmc": Target([f"{FIRMWARE}/den_library_sidecar.c",
+                    f"{STATE}/den_crc32c.c"],
+                   BRIDGE_INCLUDES),
+    "lyrics": Target([f"{FIRMWARE}/den_library_lyrics.c",
+                      f"{UI}/den_ui_type.c"],
+                     BRIDGE_INCLUDES),
 }
 
 TARGET_NAMES = list(TARGETS)
@@ -197,7 +235,7 @@ def compile_sources(sources, binary, includes=()):
     """Compile and link `sources` into `binary` with the fuzz flags."""
     binary = Path(binary)
     binary.parent.mkdir(parents=True, exist_ok=True)
-    command = [CC] + CFLAGS
+    command = [CC] + CFLAGS + LDFLAGS
     for include in includes:
         command += ["-I", str(include)]
     command += [str(source) for source in sources]
@@ -383,7 +421,7 @@ def expand_targets(values):
     """--target may repeat and may carry a comma-separated list.
 
     `all` is the aggregate: it names every target, so a campaign can say
-    `--target all` (or mix it into a list) without restating the twelve names
+    `--target all` (or mix it into a list) without restating the fifteen names
     -- and a target added to TARGETS joins the aggregate by being registered,
     not by editing a second list.
     """
@@ -452,7 +490,7 @@ def main(argv=None):
                     "ASan+UBSan.")
     parser.add_argument("--target", action="append", metavar="NAME",
                         help="target to run; repeatable or comma-separated, "
-                             "or 'all' for the aggregate (default: all twelve)")
+                             "or 'all' for the aggregate (default: all fifteen)")
     parser.add_argument("--iters", type=int, default=500,
                         help="mutations per target and seed (default: 500)")
     parser.add_argument("--seed", type=int, default=42,
@@ -476,7 +514,7 @@ def main(argv=None):
     parser.add_argument("--build-only", action="store_true",
                         help="compile the targets and stop")
     parser.add_argument("--list", action="store_true",
-                        help="print the twelve target names and stop")
+                        help="print the fifteen target names and stop")
     parser.add_argument("--json", default=None, metavar="PATH",
                         help="write a machine-readable summary here")
     parser.add_argument("--timeout", type=float, default=120.0,

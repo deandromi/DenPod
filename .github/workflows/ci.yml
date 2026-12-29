@@ -5,10 +5,15 @@
 #   companion           macOS 26, because §7.2's window is Liquid Glass and
 #                       companion/Package.swift declares .macOS(.v26). SwiftPM
 #                       refuses that manifest on anything older, so the runner is
-#                       a requirement and not a preference.
+#                       a requirement and not a preference. The job builds the
+#                       host simulator dylib first, then builds and runs the whole
+#                       Swift suite against it and refuses any skipped test.
 #   firmware-and-gates  macOS 15, the device side: §13.11's pinned compiler, every
-#                       lane's host suite, `make checks`, the gates at HEAD and
-#                       §14.11's two-build comparison.
+#                       lane's host suite, every lane's checks, and each repo-wide
+#                       gate as its own named step — the gates at HEAD, the
+#                       38-frame gallery pixel baseline, the ARM926EJ-S QEMU boot
+#                       and alignment trap, the stack and image-float gates, a
+#                       fast fuzz smoke pass, and §14.11's two-build comparison.
 #
 # Nothing here decides anything the build does not already decide: every step is a
 # target that runs on a developer's machine too (§13.12), so red CI is a red tree
@@ -16,9 +21,18 @@
 # has to build it, because no prebuilt arm-elf-eabi 9.5.0 tarball is published —
 # and the cache makes that happen once, not per run.
 #
+# The companion job deliberately does not build DenPod.app or the DMG. Since
+# 5b87475, companion-app refuses any runner whose bundle lacks the staged device
+# images (COMPANION_REQUIRE_BUNDLED_IMAGES=1), and this runner has neither the
+# pinned ARM compiler nor a staged build/release — so that step was guaranteed
+# red (the 2026-12-23 run shows all five images refused). Packaging belongs to
+# release.yml and preview-release.yml, which stage the images first
+# (COMPANION_SKIP_DEVICE_BUILD=1); per-push CI gates the suite, not the bundle.
+#
 # The path filters below keep a documentation-only push from starting anything at
 # all, and `timeout-minutes` keeps a hung job from occupying a runner for the
-# 6-hour default.
+# 6-hour default. keys/** is filtered in because tools-test links
+# keys/release/den_boot_key.c into den_inspect_boot.
 
 name: ci
 
@@ -29,6 +43,7 @@ on:
       - "bootloader/**"
       - "companion/**"
       - "firmware/**"
+      - "keys/**"
       - "shared/**"
       - "tests/**"
       - "tools/**"
@@ -41,6 +56,7 @@ on:
       - "bootloader/**"
       - "companion/**"
       - "firmware/**"
+      - "keys/**"
       - "shared/**"
       - "tests/**"
       - "tools/**"
@@ -84,8 +100,9 @@ jobs:
           key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('companion/Package.resolved', 'companion/Package.swift') }}
           restore-keys: swiftpm-${{ runner.os }}-${{ runner.arch }}-
 
-      # TranscoderTests needs ffmpeg on PATH; companion-app and the atlas need
-      # Pillow and fonttools. The venv is put on GITHUB_PATH for the steps below.
+      # TranscoderTests needs ffmpeg on PATH; the UI atlas generator and the
+      # gallery need Pillow and fonttools. The venv is put on GITHUB_PATH for
+      # the steps below.
       - name: Install companion host dependencies
         run: |
           set -euo pipefail
@@ -94,11 +111,71 @@ jobs:
           "$RUNNER_TEMP/pyvenv/bin/pip" install --quiet pillow fonttools
           echo "$RUNNER_TEMP/pyvenv/bin" >> "$GITHUB_PATH"
 
-      # `companion-dmg` depends on `companion-app`, which depends on the SwiftPM
-      # build, so this one line is the suite, the clickable bundle and the image
-      # in the order mk/companion.mk defines (§7.2, §7.9).
-      - name: Suite, app bundle and DMG
-        run: make -f mk/companion.mk companion-test companion-app companion-dmg
+      # SimulatorBridgeTests throws XCTSkip in setUpWithError when the dylib is
+      # absent, and a skipped suite is a green lie: the bridge is the
+      # companion's window onto the real firmware. Build the dylib first,
+      # explicitly, and refuse to go on without it. The simulator is host-only
+      # (clang), so this runner needs no ARM compiler.
+      - name: Build the firmware simulator dylib
+        run: |
+          set -euo pipefail
+          make -f mk/firmware.mk firmware-sim
+          if [ ! -f build/firmware/libdenpod_sim.dylib ]; then
+            echo "companion: firmware-sim produced no build/firmware/libdenpod_sim.dylib"
+            exit 1
+          fi
+
+      # The build and the suite are separate verdicts: a clean compile that
+      # never ran a test is not green (§3.1.4).
+      - name: Clean Swift build
+        run: make -f mk/companion.mk companion-build
+
+      # The lane's own target: it rebuilds firmware-sim (a no-op now), hands
+      # DENPOD_SIM_DYLIB to swift test by absolute path, and refuses a log with
+      # no summary line.
+      - name: The whole companion suite against the dylib
+        run: make -f mk/companion.mk companion-test
+
+      # companion-test checks that a summary exists; it does not check that
+      # nothing skipped. This step does: any skipped case, any non-zero skipped
+      # count in either XCTest summary format, or a SimulatorBridgeTests suite
+      # that passed zero cases fails the job.
+      - name: No skipped tests — the simulator bridge really ran
+        run: |
+          set -euo pipefail
+          log=build/companion-test.log
+
+          if grep -aqE "Test Case '.*' skipped" "$log"; then
+            echo "REFUSED: skipped test cases in the suite:"
+            grep -aE "Test Case '.*' skipped" "$log" | head -20
+            exit 1
+          fi
+          if grep -aqE "\([^)]*[1-9][0-9]* skipped" "$log"; then
+            echo "REFUSED: a summary line reports skipped tests:"
+            grep -aE "skipped" "$log" | head -20
+            exit 1
+          fi
+
+          bridge="$(grep -acE "DenPodAppTests\.SimulatorBridgeTests [^]]*\\]' passed" "$log" || true)"
+          if [ "$bridge" -eq 0 ]; then
+            echo "REFUSED: no SimulatorBridgeTests case passed — the suite skipped wholesale"
+            exit 1
+          fi
+          echo "SimulatorBridgeTests: $bridge cases passed, 0 skipped"
+
+          summary="$(grep -aE 'Executed [0-9]+ tests?, with [0-9]+ failures?' "$log" | tail -1)"
+          if [ -z "$summary" ]; then
+            echo "REFUSED: no test summary line in $log"
+            exit 1
+          fi
+          echo "$summary"
+          {
+            echo "## companion suite"
+            echo ""
+            echo "\`$summary\`"
+            echo ""
+            echo "SimulatorBridgeTests cases passed: $bridge (0 skipped)"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   firmware-and-gates:
     name: firmware and gates (macos-15)
@@ -188,18 +265,21 @@ jobs:
             exit 1
           fi
 
-      # Every lane's host suite through the root aggregate. The aggregate also
-      # carries companion-test, and the companion needs the macOS 26 SDK (§7.2);
-      # that suite is the `companion` job's, on macos-26. The list is read from
-      # the makefile itself rather than restated here, so a lane that adds a
-      # suite is run without editing this file, and the subtraction is the only
-      # name this job knows.
+      # Every lane's host suite through the root aggregate — tools, hal, boot,
+      # audio, storage, model, ui and firmware. The aggregate also carries
+      # companion-test, and the companion needs the macOS 26 SDK (§7.2); that
+      # suite is the `companion` job's, on macos-26. The list is read from the
+      # makefile itself rather than restated here, so a lane that adds a suite
+      # is run without editing this file, and the subtraction is the only name
+      # this job knows.
       - name: Run every lane's host suite
         run: |
           set -eu
           export PATH="$HOME/.rockbox-toolchain/bin:$PATH"
 
-          targets="$( { make -n -p -f Makefile 2>/dev/null || true; } \
+          # -qp prints the make database without running a single recipe, so
+          # this parse has no side effects on the runner.
+          targets="$( { make -qp -f Makefile 2>/dev/null || true; } \
             | awk -F' := ' '/^TEST_TARGETS := /{ value = $2 } END { print value }')"
           if [ -z "$targets" ]; then
             echo "TEST_TARGETS did not parse out of the Makefile; refusing to run nothing"
@@ -210,15 +290,76 @@ jobs:
           echo "make test TEST_TARGETS=\"$filtered\""
           make test TEST_TARGETS="$filtered"
 
+      # `make checks` runs every lane's CHECK_TARGETS. The six repo-wide tools
+      # gates are subtracted here and run as their own named steps below, so
+      # each gate's verdict is visible on the run page and none of them runs
+      # twice; a gate added to mk/tools.mk later stays in this aggregate and
+      # runs here until it is given a step of its own.
       - name: Run every lane's checks
-        run: PATH="$HOME/.rockbox-toolchain/bin:$PATH" make checks
+        run: |
+          set -eu
+          export PATH="$HOME/.rockbox-toolchain/bin:$PATH"
+
+          # -qp prints the make database without running a single recipe, so
+          # this parse has no side effects on the runner.
+          targets="$( { make -qp -f Makefile 2>/dev/null || true; } \
+            | awk -F' := ' '/^CHECK_TARGETS := /{ value = $2 } END { print value }')"
+          if [ -z "$targets" ]; then
+            echo "CHECK_TARGETS did not parse out of the Makefile; refusing to run nothing"
+            exit 1
+          fi
+          filtered="$(printf '%s\n' "$targets" | tr -s '[:space:]' '\n' \
+            | grep -vxE 'tools-gates|tools-repro|tools-stack|tools-image-float|tools-gallery|tools-qemu' \
+            | tr '\n' ' ')"
+          if [ -z "$(printf '%s' "$filtered" | tr -d '[:space:]')" ]; then
+            echo "every check was subtracted; refusing to run nothing"
+            exit 1
+          fi
+          echo "make checks CHECK_TARGETS=\"$filtered\""
+          make checks CHECK_TARGETS="$filtered"
 
       # The verdict, judged at the commit rather than at the working directory
-      # (§3.1.4 step 4): 0 new means the tree is the tree everyone agreed it was.
-      - name: The gates at HEAD
-        run: PATH="$HOME/.rockbox-toolchain/bin:$PATH" python3 tools/checks/den_gates.py --at HEAD
+      # (§3.1.4 step 4): 0 new means the tree is the tree everyone agreed it
+      # was. `--at auto` resolves to HEAD inside a git checkout, which is what
+      # this runner is; the layer, header, duplicate, asm, symbol and
+      # pinned-compile gates all live in this one script.
+      - name: The repo gates at HEAD — 0 findings
+        run: PATH="$HOME/.rockbox-toolchain/bin:$PATH" make -f mk/tools.mk tools-gates
+
+      # Every frame the firmware draws, compared against the committed pixel
+      # baseline (tools/render/baseline_hashes.json, 38 frames). The check
+      # refuses a missing, an extra or a changed frame, so 38/38 is enforced in
+      # both directions (§5, §8).
+      - name: Gallery pixel baseline — 38/38 frames
+        run: PATH="$HOME/.rockbox-toolchain/bin:$PATH" make -f mk/tools.mk tools-gallery
+
+      # §14.5: the bootloader and the firmware boot on a bare-metal ARM926EJ-S
+      # with SCTLR.A=1 (strict alignment), and the negative self-test proves an
+      # unaligned load really traps. qemu-system-arm comes from the brew step
+      # above, installed the same way safety.yml installs it.
+      - name: QEMU ARM926EJ-S boot & alignment trap
+        run: PATH="$HOME/.rockbox-toolchain/bin:$PATH" make -f mk/tools.mk tools-qemu
+
+      # §13.5's static ARM926EJ-S stack depth and §11.4's no-float-opcode gate
+      # over both linked images.
+      - name: Stack depth & image float gates
+        run: PATH="$HOME/.rockbox-toolchain/bin:$PATH" make -f mk/tools.mk tools-stack tools-image-float
+
+      # A fast smoke pass over the fuzz targets — clang with ASan+UBSan and
+      # -fno-sanitize-recover=all, so a crash or an undefined-behaviour report
+      # fails the job. 100 iterations on one seed is a smoke, not the campaign:
+      # safety.yml runs the multi-seed budget on a schedule.
+      - name: Fast fuzz smoke pass
+        run: |
+          set -euo pipefail
+          python3 tools/fuzz/run_fuzz.py \
+            --iters 100 --seed 42 --jobs 4 --timeout 120 \
+            --build-dir build/tools/fuzz-ci \
+            --json build/tools/fuzz-ci/summary.json \
+            --quiet
 
       # §14.11: the pinned compiler produces a byte-identical image. Two builds
-      # that share no object, compared byte for byte.
-      - name: Reproducible image
+      # that share no object, compared byte for byte — the bootloader's
+      # bootloader-ipod6g.ipod and the firmware's firmware.bin both.
+      - name: Reproducible image (§14.11 two-build check)
         run: PATH="$HOME/.rockbox-toolchain/bin:$PATH" make -f mk/tools.mk tools-repro
