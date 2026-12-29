@@ -311,17 +311,18 @@ static int case_the_wheel_reaches_the_analog_stage(void)
     CHECK_EQ(app.ui_router.now_playing.volume_visible, 0u);
     CHECK_EQ(bridge.vol_overlay_until_us, 0u);
 
-    /* A volume limit is the ceiling, and the codec's mapping is the HAL's. */
-    CHECK_EQ(den_ui_router_set_volume_limit(&app.ui_router, 1u), DEN_OK);
-    app.ui_router.now_playing.volume_255 = 250u;
+    /* Each ceiling caps the requested knob before the analog ladder. */
+    static const uint8_t caps[] = { 255u, 204u, 153u, 178u, 216u, 229u };
+    app.ui_router.now_playing.volume_255 = 255u;
     app.ui_router.now_playing.volume_visible = 1u;
-    den_playback_bridge_service(&bridge);
-    CHECK_EQ(codec.limit_enabled, 1u);
-    CHECK_EQ(codec.volume, 250u);
-    /* The register is an attenuation: a ceiling means at least 20 dB of it,
-     * so the limited value is the smaller number. */
-    CHECK(den_codec_volume_register(250u, 1u) <=
-          den_codec_volume_register(250u, 0u));
+    for (uint8_t level = 0u; level < sizeof caps; ++level)
+    {
+        CHECK_EQ(den_ui_router_set_volume_limit_level(&app.ui_router, level), DEN_OK);
+        den_playback_bridge_service(&bridge);
+        CHECK_EQ(codec.limit_enabled, 0u);
+        CHECK_EQ(codec.volume, caps[level]);
+        CHECK_EQ(app.ui_router.now_playing.volume_255, 255u);
+    }
     return 0;
 }
 
@@ -553,6 +554,8 @@ static struct
     uint32_t limits[8];
     uint32_t requests[8];
     int16_t first[8];
+    int16_t last_left[8];
+    int16_t last_right[8];
     uint32_t limit_count;
     uint32_t calls;
     uint32_t overflow;
@@ -580,6 +583,11 @@ static uint32_t partial_i2s_write(den_i2s *output, const int16_t *stereo_frames,
     }
     s_partial_write.requests[call] = frame_pairs;
     s_partial_write.first[call] = stereo_frames[0];
+    if (accepted != 0u)
+    {
+        s_partial_write.last_left[call] = stereo_frames[(accepted - 1u) * 2u];
+        s_partial_write.last_right[call] = stereo_frames[accepted * 2u - 1u];
+    }
     s_partial_write.calls++;
     output->frames_submitted += accepted;
     return accepted;
@@ -767,8 +775,8 @@ static int case_dma_pause_resume_keeps_partial_suffix(void)
     CHECK_EQ(bridge.running, 1u);
     CHECK_EQ(i2s.running, 1u);
     CHECK_EQ(s_partial_write.calls, 2u);
-    CHECK_EQ(s_partial_write.requests[1], 2047u);
-    CHECK_EQ(s_partial_write.first[1], 2000);
+    CHECK_EQ(s_partial_write.requests[1], DEN_PLAYBACK_FADE_FRAMES);
+    CHECK_EQ(s_partial_write.first[1], 0);
     CHECK_EQ(bridge.i2s_batch_len, 1024u);
     CHECK_EQ(bridge.i2s_batch_accepted, 0u);
     CHECK_EQ(bridge.i2s_batch_chunk_count, 1u);
@@ -782,7 +790,7 @@ static int case_dma_pause_resume_keeps_partial_suffix(void)
     den_playback_bridge_service_dma_only(&bridge);
     CHECK_EQ(s_partial_write.calls, 3u);
     CHECK_EQ(s_partial_write.requests[2], 1024u);
-    CHECK_EQ(s_partial_write.first[2], 5000);
+    CHECK_EQ(s_partial_write.first[2], 4995);
     CHECK_EQ(bridge.i2s_batch_len, 0u);
     CHECK_EQ(bridge.i2s_batch_chunk_count, 0u);
     CHECK_EQ(den_audio_ring_filled(&bridge.ring), 0u);
@@ -1035,7 +1043,7 @@ static int case_dma_clock_counts_retirement(void)
     CHECK_EQ(bridge.scrobble_played_ms, 0u);
     app.ui_router.now_playing.playing = 0u;
     den_playback_bridge_service(&bridge);
-    CHECK_EQ(bridge.i2s_inflight, 0u);
+    CHECK_EQ(bridge.i2s_inflight, pairs);
     CHECK_EQ(bridge.i2s_batch_len, pairs);
     CHECK_EQ(den_playback_bridge_elapsed(&bridge), 0u);
 
@@ -1043,8 +1051,81 @@ static int case_dma_clock_counts_retirement(void)
     den_playback_bridge_service(&bridge);
     CHECK_EQ(bridge.i2s_inflight, pairs);
     dma_busy = 0u;
-    den_playback_bridge_service_dma_only(&bridge);
+    den_playback_bridge_service(&bridge);
     CHECK_EQ(den_playback_bridge_elapsed(&bridge), pairs * 1000u / 44100u);
+    CHECK_EQ(bridge.audio_unmuted, 1u);
+    CHECK_EQ(bridge.fade_out, 0u);
+    return 0;
+}
+
+static int case_partial_fade_and_stop(void)
+{
+    static const uint32_t limits[] = { 1024u, 400u, 1162u, 1024u, 1562u };
+    uint32_t elapsed;
+
+    if (fresh() != 0)
+        return 1;
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                      &source, source.size), DEN_OK);
+    bridge.i2s_write_fn = partial_i2s_write;
+    partial_fake_set(limits, (uint32_t)(sizeof limits / sizeof limits[0]));
+    CHECK_EQ(stage_partial_chunks(2u), 0);
+    den_playback_bridge_service_dma_only(&bridge);
+    CHECK_EQ(s_partial_write.first[0], 0);
+    elapsed = den_playback_bridge_elapsed(&bridge);
+
+    app.ui_router.now_playing.playing = 0u;
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.fade_out, 1u);
+    CHECK_EQ(codec.muted, 0u);
+    CHECK_EQ(s_partial_write.first[1], s_partial_write.last_left[0]);
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(s_partial_write.last_left[2], 0);
+    CHECK_EQ(s_partial_write.last_right[2], 0);
+    CHECK_EQ(codec.muted, 1u);
+    CHECK_EQ(den_playback_bridge_elapsed(&bridge), elapsed);
+    CHECK_EQ(bridge.i2s_batch_len, 1024u);
+
+    app.ui_router.now_playing.playing = 1u;
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(s_partial_write.first[3], 0);
+    CHECK_EQ(bridge.i2s_batch_len, 0u);
+    den_playback_bridge_stop(&bridge);
+    CHECK_EQ(s_partial_write.first[4], s_partial_write.last_left[3]);
+    CHECK_EQ(s_partial_write.last_left[4], 0);
+    CHECK_EQ(codec.muted, 1u);
+    CHECK_EQ(s_partial_write.overflow, 0u);
+    return 0;
+}
+
+static int case_speed_advances_media_clock_and_survives_seek(void)
+{
+    uint32_t frames;
+    uint32_t elapsed;
+    uint32_t delta;
+
+    if (fresh() != 0)
+        return 1;
+    CHECK_EQ(den_ui_router_set_playback_speed(&app.ui_router, 4u), DEN_OK);
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_WAV, wav_read,
+                                      &source, source.size), DEN_OK);
+    for (uint32_t pass = 0u; pass < 30u && i2s.frames_submitted == 0u; ++pass)
+        den_playback_bridge_service(&bridge);
+    frames = i2s.frames_submitted;
+    CHECK(frames > 0u);
+    elapsed = ((frames * 3u) >> 1u) * 1000u / 44100u;
+    CHECK_EQ(den_playback_bridge_elapsed(&bridge), elapsed);
+    CHECK_EQ(bridge.scrobble_played_ms, elapsed);
+
+    CHECK_EQ(den_playback_bridge_seek_ms(&bridge, 50u), DEN_OK);
+    CHECK_EQ(den_playback_bridge_elapsed(&bridge), 50u);
+    frames = i2s.frames_submitted;
+    for (uint32_t pass = 0u; pass < 30u && i2s.frames_submitted == frames; ++pass)
+        den_playback_bridge_service(&bridge);
+    CHECK(i2s.frames_submitted > frames);
+    delta = (((i2s.frames_submitted - frames) * 3u) >> 1u) * 1000u / 44100u;
+    CHECK_EQ(den_playback_bridge_elapsed(&bridge), 50u + delta);
+    CHECK_EQ(bridge.scrobble_played_ms, elapsed + delta);
     return 0;
 }
 
@@ -1079,6 +1160,10 @@ int main(void)
 {
     static const struct den_test_case cases[] = {
         { "DMA advances time only for a retired transfer", case_dma_clock_counts_retirement },
+        { "partial fade reaches stereo zero before pause and stop",
+          case_partial_fade_and_stop },
+        { "speed advances media and scrobble clocks before and after seek",
+          case_speed_advances_media_clock_and_survives_seek },
         { "a refused EQ and gain combination is atomic", case_eq_and_replaygain_refusal_is_atomic },
         { "a start mutes the codec, sets the rate and unmutes it",
           case_start_is_muted_then_unmuted },

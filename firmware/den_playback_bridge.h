@@ -44,6 +44,7 @@
 #include "den_audio_eq.h"
 #include "den_audio_rg.h"
 #include "den_audio_ring.h"
+#include "den_audio_speed.h"
 #include "den_codec.h"
 #include "den_err.h"
 #include "den_flac.h"
@@ -67,6 +68,11 @@
  * whole run: ui_queue_* below hold only the visible window around
  * `queue_first`, published with `queue_base`/`queue_window`. */
 #define DEN_PLAYBACK_UI_QUEUE_WINDOW 32u
+
+/* 864 frames at 0.85x always fit one 1,024-frame ring chunk. */
+#define DEN_PLAYBACK_SPEED_INPUT_FRAMES 864u
+/* A Q15 envelope with a minimum step of 21 reaches zero within 1,562 frames. */
+#define DEN_PLAYBACK_FADE_FRAMES 1562u
 
 /* Decoded PCM ring: 256 chunks of 1,024 stereo pairs = 1 MiB (5.94 s at
  * 44.1 kHz), §12.9's fixed-chunk shape. The chunk is the unit §12.12 yields
@@ -251,6 +257,23 @@ typedef struct den_playback_bridge
     uint32_t i2s_batch_pairs[16];
     uint32_t i2s_batch_chunk_count;
 
+    den_audio_speed speed;
+    uint8_t speed_level;
+    uint8_t chunk_speed_level[DEN_PLAYBACK_RING_CHUNKS];
+    uint32_t speed_frame_fraction;
+    int16_t speed_input[DEN_PLAYBACK_SPEED_INPUT_FRAMES * 2u];
+
+    int16_t fade_pcm[DEN_PLAYBACK_FADE_FRAMES * 2u];
+    int16_t last_sample[2];
+    uint32_t fade_in_gain;
+    uint32_t fade_out_step;
+    uint32_t fade_out_sent;
+    den_time_t fade_deadline;
+    uint8_t last_sample_valid;
+    uint8_t fade_out;
+    uint8_t fade_resume_pending;
+    uint8_t audio_start_pending;
+
     uint32_t i2s_out_pos;
     uint32_t i2s_chunk;
     uint8_t i2s_draining;
@@ -396,6 +419,9 @@ den_err den_playback_bridge_play_perfect_duration(den_playback_bridge *bridge,
 den_err den_playback_bridge_play_mood(den_playback_bridge *bridge,
                                      int8_t valence, int8_t arousal);
 den_err den_playback_bridge_pin_current(den_playback_bridge *bridge);
+den_err den_playback_bridge_otg_add(den_playback_bridge *bridge);
+den_err den_playback_bridge_otg_play(den_playback_bridge *bridge);
+den_err den_playback_bridge_otg_clear(den_playback_bridge *bridge);
 den_err den_playback_bridge_switch_room(den_playback_bridge *bridge,
                                         uint8_t room_id);
 

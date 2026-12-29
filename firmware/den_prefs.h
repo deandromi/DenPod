@@ -13,7 +13,7 @@
  *                           key 2 backlight       one byte, option index 0..4
  *                           key 3 shuffle         one byte, 0 or 1
  *                           key 4 repeat          one byte, den_ui_np_repeat
- *                           key 5 volume_limit    one byte, 0 or 1
+ *                           key 5 volume_limit    one byte, level 0..5
  *                           key 6 eq_preset       one byte, 0..6
  *                           key 7 volume          one byte, the knob 0..255
  *                           key 8 album_view      one byte, 0 or 1
@@ -77,6 +77,7 @@
 #define DEN_PREFS_TYPE_GAME 7u
 #define DEN_PREFS_TYPE_PIN 8u
 #define DEN_PREFS_TYPE_ROOM 9u
+#define DEN_PREFS_TYPE_OTG 10u
 
 #define DEN_PREFS_PIN_BYTES 20u
 #define DEN_PREFS_PIN_RING_SLOTS 64u
@@ -103,6 +104,10 @@
 #define DEN_PREFS_KEY_SLEEP_ALBUM 16u
 #define DEN_PREFS_KEY_GAME_OPTIONS 17u
 #define DEN_PREFS_KEY_PLAYER 18u
+#define DEN_PREFS_KEY_PLAYBACK_SPEED 19u
+
+#define DEN_PREFS_VOLUME_LIMIT_LEVELS 6u
+#define DEN_PREFS_PLAYBACK_SPEED_LEVELS 5u
 
 #define DEN_PREFS_KEY_QUEUE_STATE 1u
 #define DEN_PREFS_KEY_FAILURE_LAST 1u
@@ -112,6 +117,13 @@
 #define DEN_PREFS_KEY_NEEDLE 4u
 #define DEN_PREFS_KEY_TIMELINE 5u
 #define DEN_PREFS_KEY_ROUNDS 6u
+#define DEN_PREFS_KEY_SOLITAIRE 7u
+#define DEN_PREFS_KEY_MINESWEEPER 8u
+#define DEN_PREFS_KEY_OTHELLO 9u
+#define DEN_PREFS_KEY_SNAKE 10u
+#define DEN_PREFS_KEY_CONNECT4 11u
+#define DEN_PREFS_KEY_TETRIS 12u
+#define DEN_PREFS_KEY_MEMORY 13u
 
 /* The saved queue holds up to 1024 tracks. One state-log record holds a
  * 1024-byte payload, so at most 120 hashes (8 header bytes + 120 x 8 = 968)
@@ -148,6 +160,13 @@
 #define DEN_PREFS_GAME2048_BYTES 36u
 #define DEN_PREFS_GAME_SUDOKU_CELLS 81u
 #define DEN_PREFS_GAME_SUDOKU_BYTES 84u
+#define DEN_PREFS_GAME_SOLITAIRE_BYTES 220u
+#define DEN_PREFS_GAME_MINESWEEPER_BYTES 111u
+#define DEN_PREFS_GAME_OTHELLO_BYTES 76u
+#define DEN_PREFS_GAME_SNAKE_BYTES 320u
+#define DEN_PREFS_GAME_CONNECT4_BYTES 59u
+#define DEN_PREFS_GAME_TETRIS_BYTES 233u
+#define DEN_PREFS_GAME_MEMORY_BYTES 36u
 
 /* §9.5's scrobble record: the companion's 0xDF copy reads exactly these bytes.
  * The ring is 32 slots because the log is append-only and compaction's live set
@@ -163,6 +182,7 @@
 #define DEN_PREFS_SETTINGS_BIN_BYTES 64u
 #define DEN_PREFS_SETTINGS_BIN_MAGIC 0x54534E44u /* "DNST" LE */
 #define DEN_PREFS_SETTINGS_BIN_VERSION 1u
+#define DEN_PREFS_SETTINGS_BIN_SPEED_OFFSET 36u
 #define DEN_PREFS_SETTINGS_FLAG_EQ_CUSTOM 0x0001u
 
 /* The resume payload: the hash's high word and the position, so the identity is
@@ -273,6 +293,7 @@ typedef struct den_prefs_settings_bin
      * 1. Byte 33 was reserved zero before the setting existed, so an old
      * binary decodes to 0 and the binary version stays 1. */
     uint8_t battery_always_visible;
+    uint8_t playback_speed; /* DNST byte 36, zero is 1.0x. */
 } den_prefs_settings_bin;
 
 /* One live record per slot: a setting, a resume record per spoken track, the
@@ -382,8 +403,10 @@ den_err den_prefs_load_repeat(den_prefs *prefs, uint8_t *repeat);
 den_err den_prefs_save_repeat(den_prefs *prefs, uint8_t repeat);
 
 /* §4.7 row 6's "Volume limit", one byte: 1 is on. */
-den_err den_prefs_load_volume_limit(den_prefs *prefs, uint8_t *enabled);
-den_err den_prefs_save_volume_limit(den_prefs *prefs, uint8_t enabled);
+den_err den_prefs_load_volume_limit(den_prefs *prefs, uint8_t *level);
+den_err den_prefs_save_volume_limit(den_prefs *prefs, uint8_t level);
+den_err den_prefs_load_playback_speed(den_prefs *prefs, uint8_t *speed);
+den_err den_prefs_save_playback_speed(den_prefs *prefs, uint8_t speed);
 
 /* §4.4's equalizer preset, 0..6 (0 is Off). */
 den_err den_prefs_load_eq_preset(den_prefs *prefs, uint8_t *preset);
@@ -494,6 +517,38 @@ den_err den_prefs_load_game_sudoku(den_prefs *prefs,
                                    den_prefs_game_sudoku_record *out);
 den_err den_prefs_save_game_sudoku(den_prefs *prefs,
                                    const den_prefs_game_sudoku_record *record);
+
+/* The three click-wheel game snapshots (type 7, keys 7..9), stored as raw
+ * fixed-width little-endian blobs. The UI modules validate the fields on
+ * restore; the store only keeps the bytes. Loading answers DEN_ERR_STATE
+ * when no record exists or the store is not open. */
+den_err den_prefs_load_solitaire(den_prefs *prefs, uint8_t *out,
+                                 uint32_t len);
+den_err den_prefs_save_solitaire(den_prefs *prefs, const uint8_t *data,
+                                 uint32_t len);
+den_err den_prefs_load_minesweeper(den_prefs *prefs, uint8_t *out,
+                                   uint32_t len);
+den_err den_prefs_save_minesweeper(den_prefs *prefs, const uint8_t *data,
+                                   uint32_t len);
+den_err den_prefs_load_othello(den_prefs *prefs, uint8_t *out, uint32_t len);
+den_err den_prefs_save_othello(den_prefs *prefs, const uint8_t *data,
+                               uint32_t len);
+
+/* The four post-Othello click-wheel game snapshots (type 7, keys 10..13),
+ * stored as raw fixed-width little-endian blobs. The UI modules validate the
+ * fields on restore; the store only keeps the bytes. */
+den_err den_prefs_load_snake(den_prefs *prefs, uint8_t *out, uint32_t len);
+den_err den_prefs_save_snake(den_prefs *prefs, const uint8_t *data,
+                             uint32_t len);
+den_err den_prefs_load_connect4(den_prefs *prefs, uint8_t *out, uint32_t len);
+den_err den_prefs_save_connect4(den_prefs *prefs, const uint8_t *data,
+                                uint32_t len);
+den_err den_prefs_load_tetris(den_prefs *prefs, uint8_t *out, uint32_t len);
+den_err den_prefs_save_tetris(den_prefs *prefs, const uint8_t *data,
+                              uint32_t len);
+den_err den_prefs_load_memory(den_prefs *prefs, uint8_t *out, uint32_t len);
+den_err den_prefs_save_memory(den_prefs *prefs, const uint8_t *data,
+                              uint32_t len);
 
 /* --- Internal cross-module helpers -------------------------------------
  * Shared by the den_prefs_*.c modules split from den_prefs.c. These are

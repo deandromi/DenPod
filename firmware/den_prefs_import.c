@@ -304,7 +304,9 @@ den_err den_prefs_decode_settings_bin(const uint8_t *bytes, size_t length,
         || (bytes[11] > 2u) || (bytes[12] > 1u) || (bytes[13] > 6u)
         || (bytes[15] > 1u) || (bytes[16] > 1u) || (bytes[17] > 2u)
         || (bytes[23] > 4u) || (den_prefs_sleep_timer_valid(bytes[32]) == 0u)
-        || (bytes[33] > 1u) || (bytes[34] > 1u) || (bytes[35] > 2u))
+        || (bytes[33] > 1u) || (bytes[34] > 1u) || (bytes[35] > 2u)
+        || (bytes[DEN_PREFS_SETTINGS_BIN_SPEED_OFFSET]
+            >= DEN_PREFS_PLAYBACK_SPEED_LEVELS))
     {
         return DEN_ERR_ARGUMENT;
     }
@@ -314,7 +316,7 @@ den_err den_prefs_decode_settings_bin(const uint8_t *bytes, size_t length,
     decoded.backlight_index = bytes[9];
     decoded.shuffle = bytes[10];
     decoded.repeat = bytes[11];
-    decoded.volume_limit = bytes[12];
+    decoded.volume_limit = bytes[12]; /* Legacy Off or 80% flag. */
     decoded.eq_preset = bytes[13];
     decoded.volume_255 = bytes[14];
     decoded.album_view_list = bytes[15];
@@ -348,6 +350,7 @@ den_err den_prefs_decode_settings_bin(const uint8_t *bytes, size_t length,
     decoded.battery_always_visible = bytes[33];
     decoded.player_layout = bytes[34];
     decoded.progress_style = bytes[35];
+    decoded.playback_speed = bytes[DEN_PREFS_SETTINGS_BIN_SPEED_OFFSET];
     *out = decoded;
     return DEN_OK;
 }

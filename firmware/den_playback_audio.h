@@ -16,6 +16,15 @@ uint8_t den_playback_audio_rate_supported(uint32_t rate);
 void den_playback_audio_begin(den_playback_bridge *b);
 
 void den_playback_audio_silence(den_playback_bridge *b);
+void den_playback_audio_cut(den_playback_bridge *b);
+uint8_t den_playback_audio_dma_busy(const den_playback_bridge *b);
+uint8_t den_playback_audio_service_transition(den_playback_bridge *b);
+uint32_t den_playback_audio_write(den_playback_bridge *b,
+                                  const int16_t *pcm, uint32_t pairs);
+
+void den_playback_audio_set_speed(den_playback_bridge *b, uint8_t level);
+uint32_t den_playback_audio_media_frames(den_playback_bridge *b,
+                                         uint32_t frames, uint8_t level);
 
 void den_playback_audio_note_pause(den_playback_bridge *b);
 

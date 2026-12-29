@@ -1209,6 +1209,164 @@ static int case_games_persist_across_reboot(void)
     return 0;
 }
 
+/* The three click-wheel games open from Root -> Games, play a move, and
+ * persist their snapshots across a reboot through §9.5's log. */
+static int case_wheel_games_persist_across_reboot(void)
+{
+    static den_prefs store;
+    static den_prefs store_again;
+    struct den_state_media handle = tsm_handle();
+    uint32_t sol_score_before, mines_moves_before, ot_last_before;
+
+    if (tsm_init() != 0)
+        return 1;
+    if (tsm_format() != 0)
+        return 1;
+    CHECK_EQ(den_prefs_open_media(&store, &handle), DEN_OK);
+    fresh();
+    CHECK_EQ(wire_light(), DEN_OK);
+    CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light,
+                          den_fake_wheel_read),
+             DEN_OK);
+    CHECK_EQ(den_app_set_prefs(&app, &store), DEN_OK);
+    CHECK_EQ(boot(), DEN_OK);
+
+    /* Open Solitaire from the Games list and draw a card. */
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_GAMES), DEN_OK);
+    app.ui_router.games.selected = DEN_UI_GAME_SOLITAIRE;
+    CHECK(press(DEN_WHEEL_RAW_CENTRE));
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_SOLITAIRE);
+    CHECK(press(DEN_WHEEL_RAW_CENTRE)); /* draw from the stock */
+    CHECK_EQ(app.ui_router.solitaire.waste_count, 1u);
+    sol_score_before = app.ui_router.solitaire.score;
+
+    /* Back to Root, then Games, open Minesweeper, reveal the first cell. */
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ROOT), DEN_OK);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_GAMES), DEN_OK);
+    app.ui_router.games.selected = DEN_UI_GAME_MINESWEEPER;
+    CHECK(press(DEN_WHEEL_RAW_CENTRE));
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_MINESWEEPER);
+    CHECK(press(DEN_WHEEL_RAW_CENTRE)); /* first click: mines placed */
+    CHECK_EQ(app.ui_router.minesweeper.started, 1u);
+    mines_moves_before = app.ui_router.minesweeper.moves;
+
+    /* Back to Root, then Games, open Othello, place the first disc. */
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ROOT), DEN_OK);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_GAMES), DEN_OK);
+    app.ui_router.games.selected = DEN_UI_GAME_OTHELLO;
+    CHECK(press(DEN_WHEEL_RAW_CENTRE));
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_OTHELLO);
+    CHECK(press(DEN_WHEEL_RAW_CENTRE)); /* place at the cursor */
+    CHECK_EQ(app.ui_router.othello.last, 19u);
+    ot_last_before = app.ui_router.othello.last;
+
+    /* Let the persist pass run, then reboot on a second handle. */
+    CHECK(pass_ok());
+    CHECK_EQ(app.prefs_faults, 0u);
+
+    CHECK_EQ(den_prefs_open_media(&store_again, &handle), DEN_OK);
+    fresh();
+    CHECK_EQ(wire_light(), DEN_OK);
+    CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light,
+                          den_fake_wheel_read),
+             DEN_OK);
+    CHECK_EQ(den_app_set_prefs(&app, &store_again), DEN_OK);
+    CHECK_EQ(boot(), DEN_OK);
+
+    /* All three games restored their snapshots. */
+    CHECK_EQ(app.ui_router.solitaire.waste_count, 1u);
+    CHECK_EQ(app.ui_router.solitaire.score, sol_score_before);
+    CHECK_EQ(app.ui_router.minesweeper.started, 1u);
+    CHECK_EQ(app.ui_router.minesweeper.moves, mines_moves_before);
+    CHECK_EQ(app.ui_router.othello.last, ot_last_before);
+    CHECK_EQ(app.ui_router.othello.turn, 2u);
+    return 0;
+}
+
+/* The four post-Othello games open from Root -> Games, play a move, advance
+ * their real-time ticks, and persist their snapshots across a reboot. */
+static int case_extra_games_persist_across_reboot(void)
+{
+    static den_prefs store;
+    static den_prefs store_again;
+    struct den_state_media handle = tsm_handle();
+    uint32_t snake_score_before, c4_moves_before, tet_score_before;
+    uint16_t mem_moves_before;
+
+    if (tsm_init() != 0)
+        return 1;
+    if (tsm_format() != 0)
+        return 1;
+    CHECK_EQ(den_prefs_open_media(&store, &handle), DEN_OK);
+    fresh();
+    CHECK_EQ(wire_light(), DEN_OK);
+    CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light,
+                          den_fake_wheel_read),
+             DEN_OK);
+    CHECK_EQ(den_app_set_prefs(&app, &store), DEN_OK);
+    CHECK_EQ(boot(), DEN_OK);
+
+    /* Open Snake from the Games list, turn, and let the tick advance. */
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_GAMES), DEN_OK);
+    app.ui_router.games.selected = DEN_UI_GAME_SNAKE;
+    CHECK(press(DEN_WHEEL_RAW_CENTRE));
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_SNAKE);
+    CHECK(press(DEN_WHEEL_RAW_CENTRE)); /* pause toggles */
+    CHECK(press(DEN_WHEEL_RAW_CENTRE)); /* resume */
+    den_fake_time_advance(200000u);     /* 200 ms: one movement step */
+    CHECK(pass_ok());
+    snake_score_before = app.ui_router.snake.score;
+
+    /* Back to Root, then Games, open Connect Four, drop a disc. */
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ROOT), DEN_OK);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_GAMES), DEN_OK);
+    app.ui_router.games.selected = DEN_UI_GAME_CONNECT4;
+    CHECK(press(DEN_WHEEL_RAW_CENTRE));
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_CONNECT4);
+    CHECK(press(DEN_WHEEL_RAW_CENTRE)); /* drop at the cursor */
+    c4_moves_before = app.ui_router.connect4.moves;
+    CHECK(c4_moves_before >= 1u);
+
+    /* Back to Root, then Games, open Tetris, shift and tick. */
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ROOT), DEN_OK);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_GAMES), DEN_OK);
+    app.ui_router.games.selected = DEN_UI_GAME_TETRIS;
+    CHECK(press(DEN_WHEEL_RAW_CENTRE));
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_TETRIS);
+    den_fake_time_advance(500000u);     /* 500 ms: gravity step */
+    CHECK(pass_ok());
+    tet_score_before = app.ui_router.tetris.score;
+
+    /* Back to Root, then Games, open Cover Memory, flip a card. */
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ROOT), DEN_OK);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_GAMES), DEN_OK);
+    app.ui_router.games.selected = DEN_UI_GAME_MEMORY;
+    CHECK(press(DEN_WHEEL_RAW_CENTRE));
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_MEMORY);
+    CHECK(press(DEN_WHEEL_RAW_CENTRE)); /* flip the cursor card */
+    mem_moves_before = app.ui_router.memory.moves;
+
+    /* Let the persist pass run, then reboot on a second handle. */
+    CHECK(pass_ok());
+    CHECK_EQ(app.prefs_faults, 0u);
+
+    CHECK_EQ(den_prefs_open_media(&store_again, &handle), DEN_OK);
+    fresh();
+    CHECK_EQ(wire_light(), DEN_OK);
+    CHECK_EQ(den_app_init(&app, den_board_6g_panel(), &light,
+                          den_fake_wheel_read),
+             DEN_OK);
+    CHECK_EQ(den_app_set_prefs(&app, &store_again), DEN_OK);
+    CHECK_EQ(boot(), DEN_OK);
+
+    /* All four games restored their snapshots. */
+    CHECK_EQ(app.ui_router.snake.score, snake_score_before);
+    CHECK_EQ(app.ui_router.connect4.moves, c4_moves_before);
+    CHECK_EQ(app.ui_router.tetris.score, tet_score_before);
+    CHECK_EQ(app.ui_router.memory.moves, mem_moves_before);
+    return 0;
+}
+
 /* §5.6's accent is a setting: the program restores it at boot and appends it
  * when it changes, through §9.5's log and no second format (§3.1.2). */
 static int case_accent_persists(void)
@@ -2432,6 +2590,10 @@ static const struct den_test_case cases[] = {
     {"game keys move once without playback actions", case_direct_game_keys},
     {"both games persist and resume across a boot",
      case_games_persist_across_reboot},
+    {"the three wheel games persist across a boot",
+     case_wheel_games_persist_across_reboot},
+    {"the four extra games persist across a boot",
+     case_extra_games_persist_across_reboot},
     {"the accent persists across a boot", case_accent_persists},
     {"the backlight timeout persists", case_backlight_persists},
     {"Menu held returns to the Root", case_menu_hold_returns_to_root},

@@ -13,6 +13,7 @@
  *   den_prefs_records.c   type-4 failures, type-5 scrobbles, type-8 pins,
  *                         type-9 listening rooms
  *   den_prefs_import.c    type-7 game records and the settings.bin decoder
+ *   den_prefs_otg.c       type-10 On-the-Go playlist
  *
  * Every read is one pass over the active bank, because the log is append-only
  * and its live set is "the last record for each (type, key)". A pass is bounded

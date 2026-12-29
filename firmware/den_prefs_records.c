@@ -564,3 +564,216 @@ den_err den_prefs_load_active_room(den_prefs *prefs, uint8_t *room_id)
     *room_id = scan.byte;
     return DEN_OK;
 }
+
+/* --- type 7: the click-wheel game snapshots (keys 7..9) -------------------
+ *
+ * The three snapshots are opaque fixed-width little-endian blobs: the store
+ * keeps the bytes and the UI modules validate every field on restore. One
+ * visitor and one append serve all three keys; the public functions below
+ * are thin wrappers that name the key and the expected length.
+ */
+
+struct prefs_game_blob_scan
+{
+    uint32_t key;
+    uint32_t len;
+    uint8_t *data;
+    uint8_t found;
+};
+
+static den_state_status prefs_visit_game_blob(void *context, uint16_t type,
+                                              uint32_t key,
+                                              const void *payload,
+                                              uint32_t length)
+{
+    struct prefs_game_blob_scan *scan =
+        (struct prefs_game_blob_scan *)context;
+    const uint8_t *bytes = (const uint8_t *)payload;
+    uint32_t i;
+
+    if ((scan == NULL) || (payload == NULL))
+    {
+        return DEN_STATE_OK;
+    }
+    if ((type == DEN_PREFS_TYPE_GAME) && (key == scan->key)
+        && (length == scan->len))
+    {
+        for (i = 0u; i < length; ++i)
+        {
+            scan->data[i] = bytes[i];
+        }
+        scan->found = 1u;
+    }
+    return DEN_STATE_OK;
+}
+
+static den_err prefs_load_game_blob(den_prefs *prefs, uint32_t key,
+                                    uint8_t *out, uint32_t len)
+{
+    struct prefs_game_blob_scan scan;
+
+    if ((prefs == NULL) || (out == NULL) || (len == 0u)
+        || (len > DEN_STATE_MAX_PAYLOAD))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    scan.key = key;
+    scan.len = len;
+    scan.data = out;
+    scan.found = 0u;
+    return (den_prefs_read_log(prefs, prefs_visit_game_blob, &scan) == DEN_OK
+            && scan.found != 0u)
+               ? DEN_OK
+               : DEN_ERR_STATE;
+}
+
+static den_err prefs_save_game_blob(den_prefs *prefs, uint32_t key,
+                                    const uint8_t *data, uint32_t len)
+{
+    if ((prefs == NULL) || (data == NULL) || (len == 0u)
+        || (len > DEN_STATE_MAX_PAYLOAD))
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    if (prefs->open == 0u)
+    {
+        return DEN_ERR_STATE;
+    }
+    return den_prefs_append(prefs, DEN_PREFS_TYPE_GAME, key, data, len);
+}
+
+den_err den_prefs_load_solitaire(den_prefs *prefs, uint8_t *out, uint32_t len)
+{
+    if (len != DEN_PREFS_GAME_SOLITAIRE_BYTES)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    return prefs_load_game_blob(prefs, DEN_PREFS_KEY_SOLITAIRE, out, len);
+}
+
+den_err den_prefs_save_solitaire(den_prefs *prefs, const uint8_t *data,
+                                 uint32_t len)
+{
+    if (len != DEN_PREFS_GAME_SOLITAIRE_BYTES)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    return prefs_save_game_blob(prefs, DEN_PREFS_KEY_SOLITAIRE, data, len);
+}
+
+den_err den_prefs_load_minesweeper(den_prefs *prefs, uint8_t *out,
+                                   uint32_t len)
+{
+    if (len != DEN_PREFS_GAME_MINESWEEPER_BYTES)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    return prefs_load_game_blob(prefs, DEN_PREFS_KEY_MINESWEEPER, out, len);
+}
+
+den_err den_prefs_save_minesweeper(den_prefs *prefs, const uint8_t *data,
+                                   uint32_t len)
+{
+    if (len != DEN_PREFS_GAME_MINESWEEPER_BYTES)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    return prefs_save_game_blob(prefs, DEN_PREFS_KEY_MINESWEEPER, data, len);
+}
+
+den_err den_prefs_load_othello(den_prefs *prefs, uint8_t *out, uint32_t len)
+{
+    if (len != DEN_PREFS_GAME_OTHELLO_BYTES)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    return prefs_load_game_blob(prefs, DEN_PREFS_KEY_OTHELLO, out, len);
+}
+
+den_err den_prefs_save_othello(den_prefs *prefs, const uint8_t *data,
+                               uint32_t len)
+{
+    if (len != DEN_PREFS_GAME_OTHELLO_BYTES)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    return prefs_save_game_blob(prefs, DEN_PREFS_KEY_OTHELLO, data, len);
+}
+
+/* --- type 7: the four post-Othello game snapshots (keys 10..13) --------- */
+
+den_err den_prefs_load_snake(den_prefs *prefs, uint8_t *out, uint32_t len)
+{
+    if (len != DEN_PREFS_GAME_SNAKE_BYTES)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    return prefs_load_game_blob(prefs, DEN_PREFS_KEY_SNAKE, out, len);
+}
+
+den_err den_prefs_save_snake(den_prefs *prefs, const uint8_t *data,
+                             uint32_t len)
+{
+    if (len != DEN_PREFS_GAME_SNAKE_BYTES)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    return prefs_save_game_blob(prefs, DEN_PREFS_KEY_SNAKE, data, len);
+}
+
+den_err den_prefs_load_connect4(den_prefs *prefs, uint8_t *out, uint32_t len)
+{
+    if (len != DEN_PREFS_GAME_CONNECT4_BYTES)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    return prefs_load_game_blob(prefs, DEN_PREFS_KEY_CONNECT4, out, len);
+}
+
+den_err den_prefs_save_connect4(den_prefs *prefs, const uint8_t *data,
+                                uint32_t len)
+{
+    if (len != DEN_PREFS_GAME_CONNECT4_BYTES)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    return prefs_save_game_blob(prefs, DEN_PREFS_KEY_CONNECT4, data, len);
+}
+
+den_err den_prefs_load_tetris(den_prefs *prefs, uint8_t *out, uint32_t len)
+{
+    if (len != DEN_PREFS_GAME_TETRIS_BYTES)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    return prefs_load_game_blob(prefs, DEN_PREFS_KEY_TETRIS, out, len);
+}
+
+den_err den_prefs_save_tetris(den_prefs *prefs, const uint8_t *data,
+                              uint32_t len)
+{
+    if (len != DEN_PREFS_GAME_TETRIS_BYTES)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    return prefs_save_game_blob(prefs, DEN_PREFS_KEY_TETRIS, data, len);
+}
+
+den_err den_prefs_load_memory(den_prefs *prefs, uint8_t *out, uint32_t len)
+{
+    if (len != DEN_PREFS_GAME_MEMORY_BYTES)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    return prefs_load_game_blob(prefs, DEN_PREFS_KEY_MEMORY, out, len);
+}
+
+den_err den_prefs_save_memory(den_prefs *prefs, const uint8_t *data,
+                              uint32_t len)
+{
+    if (len != DEN_PREFS_GAME_MEMORY_BYTES)
+    {
+        return DEN_ERR_ARGUMENT;
+    }
+    return prefs_save_game_blob(prefs, DEN_PREFS_KEY_MEMORY, data, len);
+}

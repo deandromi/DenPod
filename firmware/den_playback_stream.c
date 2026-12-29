@@ -12,14 +12,16 @@
 #include "den_playback_track.h"
 #include "den_playback_queue.h"
 #include "den_playback_util.h"
-#include "den_hw.h"
-#include "den_regs_s5l8702.h"
 #include "den_time.h"
 
 /* --- the six decoders, behind one switch --------------------------------- */
 
 void den_playback_stream_decoder_init(den_playback_bridge *b)
 {
+    den_playback_audio_set_speed(b, 0u);
+    if (den_audio_ring_filled(&b->ring) == 0u)
+        b->speed_frame_fraction = 0u;
+
     switch (b->format)
     {
     case DEN_INDEX_FORMAT_FLAC:
@@ -160,6 +162,7 @@ static void pb_gapless_commit(den_playback_bridge *b)
 
     b->gapless_pending = 0u;
     b->ms_rem_acc = 0u;
+    b->speed_frame_fraction = 0u;
     b->scrobble_played_ms = 0u;
     b->scrobble_logged = 0u;
     (void)den_model_playback_start(&b->playback);
@@ -283,8 +286,9 @@ void den_playback_stream_consume(den_playback_bridge *b)
         return;
     rate = (b->sample_rate != 0u) ? b->sample_rate : 44100u;
     pb_waveform(b, b->chunks[read_index], b->chunk_pairs[read_index]);
-    ms = den_playback_chunk_ms(&b->ms_rem_acc, b->chunk_pairs[read_index],
-                               rate);
+    ms = den_playback_chunk_ms(&b->ms_rem_acc,
+        den_playback_audio_media_frames(b, b->chunk_pairs[read_index],
+                                       b->chunk_speed_level[read_index]), rate);
     den_model_playback_advance(&b->playback, ms);
     pb_maybe_scrobble(b, ms);
     (void)den_audio_ring_consume(&b->ring);
@@ -304,6 +308,7 @@ static void pb_account_dma(den_playback_bridge *b, uint32_t accepted)
     while ((offset < accepted) && (b->i2s_batch_chunk_count > 0u))
     {
         uint32_t take = b->i2s_batch_pairs[0] - b->i2s_batch_accepted;
+        uint32_t index = b->ring.read & b->ring.mask;
         uint32_t ms;
 
         if (take > (accepted - offset))
@@ -313,7 +318,8 @@ static void pb_account_dma(den_playback_bridge *b, uint32_t accepted)
 
         /* Keep the same fractional clock across the original ring chunks. */
         pb_waveform(b, &b->i2s_batch[offset * 2u], take);
-        ms = den_playback_chunk_ms(&b->ms_rem_acc, take, rate);
+        ms = den_playback_chunk_ms(&b->ms_rem_acc,
+            den_playback_audio_media_frames(b, take, b->chunk_speed_level[index]), rate);
         den_model_playback_advance(&b->playback, ms);
         pb_maybe_scrobble(b, ms);
         b->i2s_batch_accepted += take;
@@ -345,20 +351,11 @@ static void pb_account_dma(den_playback_bridge *b, uint32_t accepted)
 
 void den_playback_stream_retire_dma(den_playback_bridge *b)
 {
-    /* Match den_i2s.c's PL080 channel 2 ACTIVE check. The HAL owns all
-     * writes and recycles the completed half on the next submission. */
-    const uint32_t dmac_active = 1u << 17u;
     uint32_t pairs = b->i2s_inflight;
 
     if (pairs == 0u || den_playback_audio_i2s_ready(b) == 0u)
         return;
-    if (b->i2s_active_fn != NULL)
-    {
-        if (b->i2s_active_fn(b->i2s) != 0u)
-            return;
-    }
-    else if (b->i2s->active != UINT8_MAX &&
-             (den_hw_read32(DEN_DMAC0_CH2_CONFIG) & dmac_active) != 0u)
+    if (den_playback_audio_dma_busy(b))
         return;
     b->i2s_inflight = 0u;
     pb_account_dma(b, pairs);
@@ -416,14 +413,29 @@ void den_playback_stream_drain_pcm(den_playback_bridge *b)
             return;
     }
 
-    if (b->i2s_write_fn != NULL)
-        b->i2s_inflight = b->i2s_write_fn(b->i2s, b->i2s_batch, b->i2s_batch_len);
-    else
-        b->i2s_inflight = den_i2s_write(b->i2s, b->i2s_batch, b->i2s_batch_len);
-    if (b->i2s_inflight > b->i2s_batch_len)
-        b->i2s_inflight = b->i2s_batch_len;
+    b->i2s_inflight = den_playback_audio_write(b, b->i2s_batch, b->i2s_batch_len);
     den_playback_stream_retire_dma(b);
     pb_gapless_commit(b);
+}
+
+static void pb_publish_pcm(den_playback_bridge *b, uint32_t index, uint32_t pairs)
+{
+    b->chunk_pairs[index] = pairs;
+    b->chunk_speed_level[index] = b->speed_level;
+    (void)den_audio_ring_publish(&b->ring);
+}
+
+static int pb_flush_speed(den_playback_bridge *b, uint32_t index)
+{
+    uint32_t pairs;
+
+    if (b->speed_level == 0u)
+        return 0;
+    pairs = den_audio_speed_finish(&b->speed, b->chunks[index], DEN_PLAYBACK_CHUNK_PAIRS);
+    if (pairs == 0u)
+        return 0;
+    pb_publish_pcm(b, index, pairs);
+    return 1;
 }
 
 /* One bounded step: hand a ready chunk to an idle DMA, publish a chunk, consume
@@ -436,8 +448,11 @@ void den_playback_stream_step(den_playback_bridge *b)
     int32_t status;
     uint32_t consumed = 0u;
     uint32_t rate;
+    uint32_t pull_limit = DEN_PLAYBACK_CHUNK_PAIRS;
+    int16_t *pcm;
+    uint8_t level;
 
-    if ((b->started == 0u) || (b->running == 0u))
+    if ((b->started == 0u) || (b->running == 0u) || b->fade_out)
         return;
 
     /* One bounded prefetch read per pass, ahead of the decode step: the
@@ -520,14 +535,26 @@ void den_playback_stream_step(den_playback_bridge *b)
         den_playback_audio_begin(b);
     }
 
+    level = b->app != NULL && !b->preview
+        ? den_ui_router_playback_speed(&b->app->ui_router) : 0u;
+    if (level != b->speed_level)
+    {
+        if (pb_flush_speed(b, index))
+            return;
+        den_playback_audio_set_speed(b, level);
+    }
+    pcm = b->chunks[index];
+    if (level != 0u)
+    {
+        pcm = b->speed_input;
+        pull_limit = DEN_PLAYBACK_SPEED_INPUT_FRAMES;
+    }
+
     /* Pull before feeding: a staged unit must be drained, and a feed while it
      * is staged is DEN_DEC_STAGED by the decoder's own contract. */
-    status = den_playback_stream_decoder_pull(b, b->chunks[index], DEN_PLAYBACK_CHUNK_PAIRS,
-                             &pairs);
+    status = den_playback_stream_decoder_pull(b, pcm, pull_limit, &pairs);
     if (status > 0)
     {
-        uint32_t applied;
-
         rate = den_playback_stream_decoder_rate(b);
         b->decoded_pcm = 1u;
         b->consecutive_bad_tracks = 0u;
@@ -559,10 +586,14 @@ void den_playback_stream_step(den_playback_bridge *b)
             }
         }
 
-        applied = den_audio_eq_apply(&b->eq, b->chunks[index], pairs * 2u);
-        (void)applied;
-        b->chunk_pairs[index] = pairs;
-        (void)den_audio_ring_publish(&b->ring);
+        (void)den_audio_eq_apply(&b->eq, pcm, pairs * 2u);
+        if (level != 0u)
+        {
+            pairs = den_audio_speed_process(&b->speed, pcm, pairs,
+                b->chunks[index], DEN_PLAYBACK_CHUNK_PAIRS, &consumed);
+        }
+        if (pairs != 0u)
+            pb_publish_pcm(b, index, pairs);
         return;
     }
 
@@ -585,6 +616,8 @@ void den_playback_stream_step(den_playback_bridge *b)
                                     b->current_hash);
             return;
         }
+        if (pb_flush_speed(b, index))
+            return;
         if (b->preview)
         {
             if (!den_audio_ring_filled(&b->ring)) den_playback_track_stop_stream(b, 0u);

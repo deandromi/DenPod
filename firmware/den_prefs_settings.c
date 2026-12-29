@@ -57,14 +57,28 @@ den_err den_prefs_save_repeat(den_prefs *prefs, uint8_t repeat)
     return den_prefs_save_byte(prefs, DEN_PREFS_KEY_REPEAT, repeat);
 }
 
-den_err den_prefs_load_volume_limit(den_prefs *prefs, uint8_t *enabled)
+den_err den_prefs_load_volume_limit(den_prefs *prefs, uint8_t *level)
 {
-    return den_prefs_load_byte(prefs, DEN_PREFS_KEY_VOLUME_LIMIT, enabled);
+    return den_prefs_load_byte(prefs, DEN_PREFS_KEY_VOLUME_LIMIT, level);
 }
 
-den_err den_prefs_save_volume_limit(den_prefs *prefs, uint8_t enabled)
+den_err den_prefs_save_volume_limit(den_prefs *prefs, uint8_t level)
 {
-    return den_prefs_save_byte(prefs, DEN_PREFS_KEY_VOLUME_LIMIT, enabled);
+    if (level >= DEN_PREFS_VOLUME_LIMIT_LEVELS)
+        return DEN_ERR_ARGUMENT;
+    return den_prefs_save_byte(prefs, DEN_PREFS_KEY_VOLUME_LIMIT, level);
+}
+
+den_err den_prefs_load_playback_speed(den_prefs *prefs, uint8_t *speed)
+{
+    return den_prefs_load_byte(prefs, DEN_PREFS_KEY_PLAYBACK_SPEED, speed);
+}
+
+den_err den_prefs_save_playback_speed(den_prefs *prefs, uint8_t speed)
+{
+    if (speed >= DEN_PREFS_PLAYBACK_SPEED_LEVELS)
+        return DEN_ERR_ARGUMENT;
+    return den_prefs_save_byte(prefs, DEN_PREFS_KEY_PLAYBACK_SPEED, speed);
 }
 
 den_err den_prefs_load_eq_preset(den_prefs *prefs, uint8_t *preset)

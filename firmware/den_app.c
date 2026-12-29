@@ -32,6 +32,7 @@
 #include "den_prefs.h"
 
 #include "den_app_input.h"
+#include "den_app_memory_deck.h"
 #include "den_app_power.h"
 #include "den_app_settings.h"
 
@@ -242,6 +243,8 @@ static void app_enter_loop(den_app *app)
     app->ui_frame.motion.boot_at = den_time_now();
     den_ui_router_init(&app->ui_router);
     app->album_tick_at = app->preview_at = den_time_now();
+    app->game_tick_at = den_time_now();
+    app->memory_deck_bound = 0u;
     /* Deal the §4.1 games from the clock: init's fixed seed only keeps the
      * screens non-empty until the firmware has a clock worth seeding from. */
     (void)den_ui_router_seed_games(&app->ui_router, den_time_now());
@@ -619,6 +622,64 @@ den_err den_app_poll_paced(den_app *app, int audio_ready)
     else
         app->albums.hover_us = app->albums.title_step = app->albums.title_wait_us = 0u;
     app->album_tick_at = den_time_now();
+
+    /* Cover Memory's deck: bind the library's album covers on entry, and
+     * release the binding when the screen is left so a later entry rebinds
+     * against a possibly changed library window. */
+    if (app->ui_router.active == DEN_UI_SCREEN_MEMORY)
+    {
+        if (app->memory_deck_bound == 0u)
+        {
+            den_app_memory_deck_bind(app);
+            app->draw_pending = 1u;
+        }
+    }
+    else if (app->memory_deck_bound != 0u)
+    {
+        app->memory_deck_bound = 0u;
+    }
+
+    /* Real-time game ticks: Snake's movement accumulator, Tetris's gravity
+     * and Cover Memory's mismatch auto-flip. The elapsed microseconds become
+     * milliseconds by a shift (>> 10 approximates / 1000; the 2.4% error is
+     * far below one tick interval), so no divide helper appears (§1.2). */
+    if (app->ui_router.game_options == 0u
+        && den_app_display_visible(app) != 0u)
+    {
+        uint32_t dt_ms = (uint32_t)(den_time_since(app->game_tick_at) >> 10);
+        uint8_t ticked = 0u;
+
+        switch (app->ui_router.active)
+        {
+        case DEN_UI_SCREEN_SNAKE:
+            if (app->ui_router.snake.paused == 0u
+                && app->ui_router.snake.over == 0u)
+            {
+                ticked = den_ui_snake_tick(&app->ui_router.snake, dt_ms);
+            }
+            break;
+        case DEN_UI_SCREEN_TETRIS:
+            if (app->ui_router.tetris.over == 0u)
+            {
+                ticked = den_ui_tetris_tick(&app->ui_router.tetris, dt_ms);
+            }
+            break;
+        case DEN_UI_SCREEN_MEMORY:
+            ticked = den_ui_memory_tick(&app->ui_router.memory, dt_ms);
+            break;
+        default:
+            break;
+        }
+        if (ticked != 0u)
+        {
+            app->draw_pending = 1u;
+        }
+        app->game_tick_at = den_time_now();
+    }
+    else
+    {
+        app->game_tick_at = den_time_now();
+    }
 
     if (app->ui_router.active == DEN_UI_SCREEN_ROOT && den_app_display_visible(app) != 0u && !app->ui_router.root.update_notice &&
         app->ui_router.root.selected != DEN_UI_ROOT_SLEEP)

@@ -91,6 +91,246 @@ static uint8_t app_sudoku_unchanged(const den_app *app,
                      && (game->solved == app->sudoku_solved_saved));
 }
 
+/* The three click-wheel games snapshot through their UI modules' export
+ * functions into fixed-size little-endian blobs; the app keeps the last
+ * blob for a byte compare, so an unchanged game costs one memcmp per pass. */
+
+static void app_solitaire_snapshot(den_app *app, const den_ui_solitaire *game)
+{
+    den_ui_solitaire_snapshot snap;
+
+    den_ui_solitaire_export(game, &snap);
+    for (uint32_t i = 0u; i < (uint32_t)sizeof snap; ++i)
+    {
+        app->solitaire_saved[i] = ((const uint8_t *)&snap)[i];
+    }
+    app->solitaire_saved_valid = 1u;
+}
+
+static uint8_t app_solitaire_unchanged(const den_app *app,
+                                       const den_ui_solitaire *game)
+{
+    den_ui_solitaire_snapshot snap;
+    uint32_t i;
+
+    if (app->solitaire_saved_valid == 0u)
+    {
+        return 0u;
+    }
+    den_ui_solitaire_export(game, &snap);
+    for (i = 0u; i < (uint32_t)sizeof snap; ++i)
+    {
+        if (((const uint8_t *)&snap)[i] != app->solitaire_saved[i])
+        {
+            return 0u;
+        }
+    }
+    return 1u;
+}
+
+static void app_minesweeper_snapshot(den_app *app,
+                                     const den_ui_minesweeper *game)
+{
+    den_ui_minesweeper_snapshot snap;
+
+    den_ui_minesweeper_export(game, &snap);
+    for (uint32_t i = 0u; i < (uint32_t)sizeof snap; ++i)
+    {
+        app->minesweeper_saved[i] = ((const uint8_t *)&snap)[i];
+    }
+    app->minesweeper_saved_valid = 1u;
+}
+
+static uint8_t app_minesweeper_unchanged(const den_app *app,
+                                         const den_ui_minesweeper *game)
+{
+    den_ui_minesweeper_snapshot snap;
+    uint32_t i;
+
+    if (app->minesweeper_saved_valid == 0u)
+    {
+        return 0u;
+    }
+    den_ui_minesweeper_export(game, &snap);
+    for (i = 0u; i < (uint32_t)sizeof snap; ++i)
+    {
+        if (((const uint8_t *)&snap)[i] != app->minesweeper_saved[i])
+        {
+            return 0u;
+        }
+    }
+    return 1u;
+}
+
+static void app_othello_snapshot(den_app *app, const den_ui_othello *game)
+{
+    den_ui_othello_snapshot snap;
+
+    den_ui_othello_export(game, &snap);
+    for (uint32_t i = 0u; i < (uint32_t)sizeof snap; ++i)
+    {
+        app->othello_saved[i] = ((const uint8_t *)&snap)[i];
+    }
+    app->othello_saved_valid = 1u;
+}
+
+static uint8_t app_othello_unchanged(const den_app *app,
+                                     const den_ui_othello *game)
+{
+    den_ui_othello_snapshot snap;
+    uint32_t i;
+
+    if (app->othello_saved_valid == 0u)
+    {
+        return 0u;
+    }
+    den_ui_othello_export(game, &snap);
+    for (i = 0u; i < (uint32_t)sizeof snap; ++i)
+    {
+        if (((const uint8_t *)&snap)[i] != app->othello_saved[i])
+        {
+            return 0u;
+        }
+    }
+    return 1u;
+}
+
+/* The four post-Othello games snapshot through their UI modules' export
+ * functions into fixed-size little-endian blobs, exactly like the three
+ * above. One pair of helpers per game keeps the pattern readable. */
+
+static void app_snake_snapshot(den_app *app, const den_ui_snake *game)
+{
+    den_ui_snake_snapshot snap;
+
+    den_ui_snake_export(game, &snap);
+    for (uint32_t i = 0u; i < (uint32_t)sizeof snap; ++i)
+    {
+        app->snake_saved[i] = ((const uint8_t *)&snap)[i];
+    }
+    app->snake_saved_valid = 1u;
+}
+
+static uint8_t app_snake_unchanged(const den_app *app,
+                                   const den_ui_snake *game)
+{
+    den_ui_snake_snapshot snap;
+    uint32_t i;
+
+    if (app->snake_saved_valid == 0u)
+    {
+        return 0u;
+    }
+    den_ui_snake_export(game, &snap);
+    for (i = 0u; i < (uint32_t)sizeof snap; ++i)
+    {
+        if (((const uint8_t *)&snap)[i] != app->snake_saved[i])
+        {
+            return 0u;
+        }
+    }
+    return 1u;
+}
+
+static void app_connect4_snapshot(den_app *app, const den_ui_connect4 *game)
+{
+    den_ui_connect4_snapshot snap;
+
+    den_ui_connect4_export(game, &snap);
+    for (uint32_t i = 0u; i < (uint32_t)sizeof snap; ++i)
+    {
+        app->connect4_saved[i] = ((const uint8_t *)&snap)[i];
+    }
+    app->connect4_saved_valid = 1u;
+}
+
+static uint8_t app_connect4_unchanged(const den_app *app,
+                                      const den_ui_connect4 *game)
+{
+    den_ui_connect4_snapshot snap;
+    uint32_t i;
+
+    if (app->connect4_saved_valid == 0u)
+    {
+        return 0u;
+    }
+    den_ui_connect4_export(game, &snap);
+    for (i = 0u; i < (uint32_t)sizeof snap; ++i)
+    {
+        if (((const uint8_t *)&snap)[i] != app->connect4_saved[i])
+        {
+            return 0u;
+        }
+    }
+    return 1u;
+}
+
+static void app_tetris_snapshot(den_app *app, const den_ui_tetris *game)
+{
+    den_ui_tetris_snapshot snap;
+
+    den_ui_tetris_export(game, &snap);
+    for (uint32_t i = 0u; i < (uint32_t)sizeof snap; ++i)
+    {
+        app->tetris_saved[i] = ((const uint8_t *)&snap)[i];
+    }
+    app->tetris_saved_valid = 1u;
+}
+
+static uint8_t app_tetris_unchanged(const den_app *app,
+                                    const den_ui_tetris *game)
+{
+    den_ui_tetris_snapshot snap;
+    uint32_t i;
+
+    if (app->tetris_saved_valid == 0u)
+    {
+        return 0u;
+    }
+    den_ui_tetris_export(game, &snap);
+    for (i = 0u; i < (uint32_t)sizeof snap; ++i)
+    {
+        if (((const uint8_t *)&snap)[i] != app->tetris_saved[i])
+        {
+            return 0u;
+        }
+    }
+    return 1u;
+}
+
+static void app_memory_snapshot(den_app *app, const den_ui_memory *game)
+{
+    den_ui_memory_snapshot snap;
+
+    den_ui_memory_export(game, &snap);
+    for (uint32_t i = 0u; i < (uint32_t)sizeof snap; ++i)
+    {
+        app->memory_saved[i] = ((const uint8_t *)&snap)[i];
+    }
+    app->memory_saved_valid = 1u;
+}
+
+static uint8_t app_memory_unchanged(const den_app *app,
+                                    const den_ui_memory *game)
+{
+    den_ui_memory_snapshot snap;
+    uint32_t i;
+
+    if (app->memory_saved_valid == 0u)
+    {
+        return 0u;
+    }
+    den_ui_memory_export(game, &snap);
+    for (i = 0u; i < (uint32_t)sizeof snap; ++i)
+    {
+        if (((const uint8_t *)&snap)[i] != app->memory_saved[i])
+        {
+            return 0u;
+        }
+    }
+    return 1u;
+}
+
 /* v1 game records. Chess fields are single bytes. Quiz hashes are LE,
  * followed by the four answer slots and eight single-byte counters. */
 static int app_valid_round(const den_quiz_save *s, unsigned timeline)
@@ -226,6 +466,13 @@ void den_app_games_load(den_app *app)
 {
     den_ui_game2048 *g2048 = &app->ui_router.game2048;
     den_ui_sudoku *gsudoku = &app->ui_router.sudoku;
+    den_ui_solitaire *gsol = &app->ui_router.solitaire;
+    den_ui_minesweeper *gmines = &app->ui_router.minesweeper;
+    den_ui_othello *gothello = &app->ui_router.othello;
+    den_ui_snake *gsnake = &app->ui_router.snake;
+    den_ui_connect4 *gconnect4 = &app->ui_router.connect4;
+    den_ui_tetris *gtetris = &app->ui_router.tetris;
+    den_ui_memory *gmemory = &app->ui_router.memory;
 
     app->game_options_saved = 0u;
     app->game_frame_at = den_time_now();
@@ -260,6 +507,62 @@ void den_app_games_load(den_app *app)
                                         rsudoku.entries, rsudoku.cursor,
                                         rsudoku.solved);
         }
+        {
+            den_ui_solitaire_snapshot snap;
+            if (den_prefs_load_solitaire(app->prefs, (uint8_t *)&snap,
+                                         (uint32_t)sizeof snap) == DEN_OK)
+            {
+                (void)den_ui_solitaire_restore(gsol, &snap);
+            }
+        }
+        {
+            den_ui_minesweeper_snapshot snap;
+            if (den_prefs_load_minesweeper(app->prefs, (uint8_t *)&snap,
+                                           (uint32_t)sizeof snap) == DEN_OK)
+            {
+                (void)den_ui_minesweeper_restore(gmines, &snap);
+            }
+        }
+        {
+            den_ui_othello_snapshot snap;
+            if (den_prefs_load_othello(app->prefs, (uint8_t *)&snap,
+                                       (uint32_t)sizeof snap) == DEN_OK)
+            {
+                (void)den_ui_othello_restore(gothello, &snap);
+            }
+        }
+        {
+            den_ui_snake_snapshot snap;
+            if (den_prefs_load_snake(app->prefs, (uint8_t *)&snap,
+                                     (uint32_t)sizeof snap) == DEN_OK)
+            {
+                (void)den_ui_snake_restore(gsnake, &snap);
+            }
+        }
+        {
+            den_ui_connect4_snapshot snap;
+            if (den_prefs_load_connect4(app->prefs, (uint8_t *)&snap,
+                                        (uint32_t)sizeof snap) == DEN_OK)
+            {
+                (void)den_ui_connect4_restore(gconnect4, &snap);
+            }
+        }
+        {
+            den_ui_tetris_snapshot snap;
+            if (den_prefs_load_tetris(app->prefs, (uint8_t *)&snap,
+                                      (uint32_t)sizeof snap) == DEN_OK)
+            {
+                (void)den_ui_tetris_restore(gtetris, &snap);
+            }
+        }
+        {
+            den_ui_memory_snapshot snap;
+            if (den_prefs_load_memory(app->prefs, (uint8_t *)&snap,
+                                      (uint32_t)sizeof snap) == DEN_OK)
+            {
+                (void)den_ui_memory_restore(gmemory, &snap);
+            }
+        }
     }
     if (app->prefs)
     {
@@ -279,6 +582,13 @@ void den_app_games_load(den_app *app)
     app_extra_games(app, 1);
     app_game2048_snapshot(app, g2048);
     app_sudoku_snapshot(app, gsudoku);
+    app_solitaire_snapshot(app, gsol);
+    app_minesweeper_snapshot(app, gmines);
+    app_othello_snapshot(app, gothello);
+    app_snake_snapshot(app, gsnake);
+    app_connect4_snapshot(app, gconnect4);
+    app_tetris_snapshot(app, gtetris);
+    app_memory_snapshot(app, gmemory);
 }
 
 /* Game dirty bits and snapshot markers advance only after a successful append;
@@ -373,6 +683,126 @@ void den_app_games_persist(den_app *app)
         else
         {
             app_sudoku_snapshot(app, gsudoku);
+        }
+    }
+    /* The three click-wheel games: export, compare, append on change. */
+    {
+        den_ui_solitaire *gsol = &app->ui_router.solitaire;
+        den_ui_minesweeper *gmines = &app->ui_router.minesweeper;
+        den_ui_othello *gothello = &app->ui_router.othello;
+
+        if (app_solitaire_unchanged(app, gsol) == 0u)
+        {
+            den_ui_solitaire_snapshot snap;
+            den_ui_solitaire_export(gsol, &snap);
+            if ((app->prefs != NULL)
+                && (den_prefs_save_solitaire(app->prefs, (const uint8_t *)&snap,
+                                             (uint32_t)sizeof snap) != DEN_OK))
+            {
+                app->prefs_faults++;
+            }
+            else
+            {
+                app_solitaire_snapshot(app, gsol);
+            }
+        }
+        if (app_minesweeper_unchanged(app, gmines) == 0u)
+        {
+            den_ui_minesweeper_snapshot snap;
+            den_ui_minesweeper_export(gmines, &snap);
+            if ((app->prefs != NULL)
+                && (den_prefs_save_minesweeper(app->prefs, (const uint8_t *)&snap,
+                                               (uint32_t)sizeof snap) != DEN_OK))
+            {
+                app->prefs_faults++;
+            }
+            else
+            {
+                app_minesweeper_snapshot(app, gmines);
+            }
+        }
+        if (app_othello_unchanged(app, gothello) == 0u)
+        {
+            den_ui_othello_snapshot snap;
+            den_ui_othello_export(gothello, &snap);
+            if ((app->prefs != NULL)
+                && (den_prefs_save_othello(app->prefs, (const uint8_t *)&snap,
+                                           (uint32_t)sizeof snap) != DEN_OK))
+            {
+                app->prefs_faults++;
+            }
+            else
+            {
+                app_othello_snapshot(app, gothello);
+            }
+        }
+    }
+    /* The four post-Othello games: same export, compare, append pattern. */
+    {
+        den_ui_snake *gsnake = &app->ui_router.snake;
+        den_ui_connect4 *gconnect4 = &app->ui_router.connect4;
+        den_ui_tetris *gtetris = &app->ui_router.tetris;
+        den_ui_memory *gmemory = &app->ui_router.memory;
+
+        if (app_snake_unchanged(app, gsnake) == 0u)
+        {
+            den_ui_snake_snapshot snap;
+            den_ui_snake_export(gsnake, &snap);
+            if ((app->prefs != NULL)
+                && (den_prefs_save_snake(app->prefs, (const uint8_t *)&snap,
+                                         (uint32_t)sizeof snap) != DEN_OK))
+            {
+                app->prefs_faults++;
+            }
+            else
+            {
+                app_snake_snapshot(app, gsnake);
+            }
+        }
+        if (app_connect4_unchanged(app, gconnect4) == 0u)
+        {
+            den_ui_connect4_snapshot snap;
+            den_ui_connect4_export(gconnect4, &snap);
+            if ((app->prefs != NULL)
+                && (den_prefs_save_connect4(app->prefs, (const uint8_t *)&snap,
+                                            (uint32_t)sizeof snap) != DEN_OK))
+            {
+                app->prefs_faults++;
+            }
+            else
+            {
+                app_connect4_snapshot(app, gconnect4);
+            }
+        }
+        if (app_tetris_unchanged(app, gtetris) == 0u)
+        {
+            den_ui_tetris_snapshot snap;
+            den_ui_tetris_export(gtetris, &snap);
+            if ((app->prefs != NULL)
+                && (den_prefs_save_tetris(app->prefs, (const uint8_t *)&snap,
+                                          (uint32_t)sizeof snap) != DEN_OK))
+            {
+                app->prefs_faults++;
+            }
+            else
+            {
+                app_tetris_snapshot(app, gtetris);
+            }
+        }
+        if (app_memory_unchanged(app, gmemory) == 0u)
+        {
+            den_ui_memory_snapshot snap;
+            den_ui_memory_export(gmemory, &snap);
+            if ((app->prefs != NULL)
+                && (den_prefs_save_memory(app->prefs, (const uint8_t *)&snap,
+                                          (uint32_t)sizeof snap) != DEN_OK))
+            {
+                app->prefs_faults++;
+            }
+            else
+            {
+                app_memory_snapshot(app, gmemory);
+            }
         }
     }
 }

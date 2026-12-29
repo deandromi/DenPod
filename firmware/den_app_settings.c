@@ -205,11 +205,7 @@ static void app_load_volume_limit(den_app *app)
     {
         return;
     }
-    if (saved > 1u)
-    {
-        return;
-    }
-    (void)den_ui_router_set_volume_limit(&app->ui_router, saved);
+    (void)den_ui_router_set_volume_limit_level(&app->ui_router, saved);
 }
 
 /* §4.4's equalizer preset. The curve itself is the playback bridge's: it owns
@@ -359,6 +355,12 @@ void den_app_settings_load(den_app *app)
     app_load_shuffle(app);
     app_load_repeat(app);
     app_load_volume_limit(app);
+    if (app->prefs != NULL)
+    {
+        uint8_t speed;
+        if (den_prefs_load_playback_speed(app->prefs, &speed) == DEN_OK)
+            (void)den_ui_router_set_playback_speed(&app->ui_router, speed);
+    }
     app_load_eq_preset(app);
     app_load_volume(app);
     app_load_battery_icon(app);
@@ -369,7 +371,8 @@ void den_app_settings_load(den_app *app)
         den_ui_router_battery_always_visible(&app->ui_router);
     app->shuffle_saved = den_ui_router_shuffle(&app->ui_router);
     app->repeat_saved = (uint8_t)den_ui_router_repeat(&app->ui_router);
-    app->volume_limit_saved = den_ui_router_volume_limit(&app->ui_router);
+    app->volume_limit_saved = den_ui_router_volume_limit_level(&app->ui_router);
+    app->playback_speed_saved = den_ui_router_playback_speed(&app->ui_router);
     app->eq_preset_saved = den_ui_router_eq_preset(&app->ui_router);
     app->volume_saved = app->ui_router.now_playing.volume_255;
 
@@ -525,8 +528,10 @@ void den_app_settings_persist(den_app *app)
                      &app->shuffle_saved, den_prefs_save_shuffle);
     app_persist_byte(app, (uint8_t)den_ui_router_repeat(&app->ui_router),
                      &app->repeat_saved, den_prefs_save_repeat);
-    app_persist_byte(app, den_ui_router_volume_limit(&app->ui_router),
+    app_persist_byte(app, den_ui_router_volume_limit_level(&app->ui_router),
                      &app->volume_limit_saved, den_prefs_save_volume_limit);
+    app_persist_byte(app, den_ui_router_playback_speed(&app->ui_router),
+                     &app->playback_speed_saved, den_prefs_save_playback_speed);
     app_persist_byte(app, den_ui_router_eq_preset(&app->ui_router),
                      &app->eq_preset_saved, den_prefs_save_eq_preset);
 

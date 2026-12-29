@@ -64,6 +64,12 @@ static const char *app_pin_current(den_app *app)
         ? "Memory pin saved" : "Could not save memory pin";
 }
 
+static void app_otg_notice(den_app *app, const char *notice)
+{
+    app->ui_router.listening.status = notice;
+    app->otg_notice_until = den_time_add_us(den_time_now(), 1500000u);
+}
+
 static void app_listening_action(den_app *app)
 {
     den_ui_router *router = &app->ui_router;
@@ -112,6 +118,26 @@ static void app_listening_action(den_app *app)
         err = den_playback_bridge_switch_room(app->playback, argument);
         router->listening.status = err == DEN_OK ? "Room ready" :
                                    "Could not switch rooms";
+        return;
+    case DEN_UI_LISTENING_OTG_ADD:
+        if (app->playback->current_hash == 0u || app->playback->preview)
+        {
+            app_otg_notice(app, "Play a track to add it");
+            return;
+        }
+        err = den_playback_bridge_otg_add(app->playback);
+        app_otg_notice(app, err == DEN_OK ? "Saved to On-the-Go" :
+            err == DEN_ERR_FULL ? "On-the-Go is full" : "Could not save On-the-Go");
+        return;
+    case DEN_UI_LISTENING_OTG_PLAY:
+        err = den_playback_bridge_otg_play(app->playback);
+        if (err != DEN_OK)
+            app_otg_notice(app, err == DEN_ERR_UNSUPPORTED ?
+                "No playable tracks in On-the-Go" : "Could not play On-the-Go");
+        break;
+    case DEN_UI_LISTENING_OTG_CLEAR:
+        err = den_playback_bridge_otg_clear(app->playback);
+        app_otg_notice(app, err == DEN_OK ? "On-the-Go cleared" : "Could not clear On-the-Go");
         return;
     default:
         return;
@@ -313,8 +339,38 @@ void den_app_input_reset_held(den_app *app)
 static void handle_games_input(den_app *app, den_input_event ev, uint8_t *handled)
 {
     den_ui_router *r = &app->ui_router;
-    uint8_t *motion = (r->active == DEN_UI_SCREEN_GAME2048)
-                      ? &r->game2048.motion : &r->sudoku.motion;
+    uint8_t *motion;
+
+    switch (r->active)
+    {
+    case DEN_UI_SCREEN_GAME2048:
+        motion = &r->game2048.motion;
+        break;
+    case DEN_UI_SCREEN_SOLITAIRE:
+        motion = &r->solitaire.motion;
+        break;
+    case DEN_UI_SCREEN_MINESWEEPER:
+        motion = &r->minesweeper.motion;
+        break;
+    case DEN_UI_SCREEN_OTHELLO:
+        motion = &r->othello.motion;
+        break;
+    case DEN_UI_SCREEN_SNAKE:
+        motion = &r->snake.motion;
+        break;
+    case DEN_UI_SCREEN_CONNECT4:
+        motion = &r->connect4.motion;
+        break;
+    case DEN_UI_SCREEN_TETRIS:
+        motion = &r->tetris.motion;
+        break;
+    case DEN_UI_SCREEN_MEMORY:
+        motion = &r->memory.motion;
+        break;
+    default:
+        motion = &r->sudoku.motion;
+        break;
+    }
 
     app->menu_down = app->play_down = 0u;
     app->prev_down = app->next_down = 0u;
@@ -668,6 +724,20 @@ void den_app_input_step(den_sched_participant *self, den_time_t deadline)
     {
         return;
     }
+    if (app->otg_notice_until != 0u &&
+        den_time_reached(den_time_now(), app->otg_notice_until))
+    {
+        den_ui_router *router = &app->ui_router;
+        app->otg_notice_until = 0u;
+        if (router->listening.page == DEN_UI_LISTENING_OTG &&
+            router->listening.status != NULL)
+        {
+            router->listening.status = NULL;
+            if (router->active == DEN_UI_SCREEN_GAMES &&
+                router->extras_page == DEN_UI_EXTRAS_LISTENING)
+                app->draw_pending = 1u;
+        }
+    }
     if (den_input_poll(&app->input, &ev) != DEN_OK)
     {
         return;
@@ -777,7 +847,7 @@ void den_app_input_step(den_sched_participant *self, den_time_t deadline)
 
     /* The games screens consume the pass whole. */
     if ((app->ui_router.active >= DEN_UI_SCREEN_GAME2048)
-        && (app->ui_router.active <= DEN_UI_SCREEN_TIMELINE))
+        && (app->ui_router.active <= DEN_UI_SCREEN_MEMORY))
     {
         handle_games_input(app, ev, &handled);
         return;

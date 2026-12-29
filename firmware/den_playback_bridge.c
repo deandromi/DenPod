@@ -44,7 +44,6 @@ void den_playback_bridge_init(den_playback_bridge *bridge, den_app *app)
     bridge->i2s = NULL;
     bridge->i2s_write_fn = NULL;
     bridge->i2s_active_fn = NULL;
-    bridge->i2s_inflight = 0u;
     bridge->queue_refresh_pending = 0u;
     bridge->decoded_pcm = 0u;
     bridge->pmu = NULL;
@@ -104,7 +103,11 @@ void den_playback_bridge_init(den_playback_bridge *bridge, den_app *app)
     bridge->i2s_draining = 0u;
     bridge->vol_overlay_until_us = 0u;
     bridge->vol_visible_seen = 0u;
-    bridge->audio_unmuted = 0u;
+    den_playback_audio_cut(bridge);
+    bridge->speed_frame_fraction = 0u;
+    den_playback_audio_set_speed(bridge, 0u);
+    for (uint32_t i = 0u; i < DEN_PLAYBACK_RING_CHUNKS; ++i)
+        bridge->chunk_speed_level[i] = 0u;
     bridge->last_vol_255 = 0u;
     bridge->last_vol_limit = 0u;
     bridge->volume_dirty = 0u;
@@ -169,6 +172,7 @@ void den_playback_bridge_stop(den_playback_bridge *bridge)
     bridge->consecutive_bad_tracks = 0u;
     if (bridge->app != NULL)
         bridge->app->ui_router.now_playing.playing = 0u;
+    (void)den_playback_audio_service_transition(bridge);
 }
 
 /* Explicit mapping between the UI repeat vocabulary (OFF=0, ALL=1, ONE=2) and
@@ -195,7 +199,11 @@ void den_playback_bridge_service(den_playback_bridge *bridge)
 
     if (bridge->app != NULL)
     {
-        if (den_playback_quiz_service(bridge)) return;
+        if (den_playback_quiz_service(bridge))
+        {
+            (void)den_playback_audio_service_transition(bridge);
+            return;
+        }
         if (bridge->queue_refresh_pending &&
             bridge->app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING &&
             bridge->app->ui_router.now_playing.view == DEN_UI_NP_VIEW_QUEUE)
@@ -226,10 +234,12 @@ void den_playback_bridge_service(den_playback_bridge *bridge)
                  * pauses it, not only when it ends. Pausing keeps the clock's
                  * elapsed_ms intact so resuming continues mid-track. */
                 den_playback_stream_retire_dma(bridge);
-                den_playback_audio_resume_save(bridge);
+                if (bridge->i2s_inflight == 0u)
+                    den_playback_audio_resume_save(bridge);
                 if (bridge->started == 0u)
                     (void)den_model_playback_stop(&bridge->playback);
                 den_playback_audio_silence(bridge);
+                bridge->fade_resume_pending = (uint8_t)(bridge->i2s_inflight != 0u);
                 /* The pause the lazy codec power-off counts from, and a
                  * paused burst stops reading: the HDD may sleep on the
                  * buffered bytes while the person is paused. */
@@ -262,7 +272,8 @@ void den_playback_bridge_service(den_playback_bridge *bridge)
     }
 
     den_playback_audio_power_service(bridge);
-    den_playback_stream_step(bridge);
+    if (!den_playback_audio_service_transition(bridge))
+        den_playback_stream_step(bridge);
     den_playback_nowplaying_update_clock(bridge);
 }
 
@@ -471,14 +482,18 @@ den_err den_playback_bridge_seek_ms(den_playback_bridge *bridge,
     bridge->gapless_pending = 0u;
     (void)den_audio_ring_init(&bridge->ring, DEN_PLAYBACK_RING_CHUNKS);
     (void)den_audio_eq_reset(&bridge->eq);
+    den_playback_audio_set_speed(bridge, 0u);
+    bridge->speed_frame_fraction = 0u;
     /* The ring is empty but the transmitter may still hold the old
      * position's DMA halves: stop/start it so stale audio cannot play
      * into the new position. Only while actually sounding — a paused
      * seek leaves the (already stopped) transmitter alone. */
-    if ((bridge->audio_unmuted != 0u) && (den_playback_audio_i2s_ready(bridge) != 0u))
+    if (bridge->running != 0u && bridge->audio_unmuted != 0u
+        && den_playback_audio_i2s_ready(bridge) != 0u)
     {
-        (void)den_i2s_stop(bridge->i2s);
-        (void)den_i2s_start(bridge->i2s);
+        den_playback_audio_silence(bridge);
+        den_playback_audio_begin(bridge);
+        (void)den_playback_audio_service_transition(bridge);
     }
     bridge->ms_rem_acc = 0u;
     if (wait_for_frame)

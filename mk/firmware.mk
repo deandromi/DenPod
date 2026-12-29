@@ -64,11 +64,11 @@ FW_KEY_FORCE := $(if $(filter-out $(FW_ROOT)/shared/services/state,$(DEN_KEY_DIR
 FW_SRC        := $(FW_DIR)/den_app.c \
                  $(FW_DIR)/den_app_input.c $(FW_DIR)/den_app_power.c \
                  $(FW_DIR)/den_app_settings.c $(FW_DIR)/den_app_import.c \
-                 $(FW_DIR)/den_app_games_state.c \
+                 $(FW_DIR)/den_app_games_state.c $(FW_DIR)/den_app_memory_deck.c \
                  $(FW_DIR)/den_gaps.c \
                  $(FW_DIR)/den_prefs.c $(FW_DIR)/den_prefs_settings.c \
                  $(FW_DIR)/den_prefs_queue.c $(FW_DIR)/den_prefs_records.c \
-                 $(FW_DIR)/den_prefs_import.c \
+                 $(FW_DIR)/den_prefs_import.c $(FW_DIR)/den_prefs_otg.c \
                  $(FW_DIR)/den_usb_bridge.c \
                  $(FW_DIR)/den_storage.c \
                  $(FW_DIR)/den_library_bridge.c \
@@ -88,10 +88,10 @@ FW_DEVICE_SRC := $(FW_DIR)/main.c $(FW_DIR)/den_runtime.c $(FW_SRC)
 FW_HEADS      := $(wildcard $(FW_DIR)/*.h)
 FW_UNITS      := main den_runtime \
                  den_app den_app_input den_app_power den_app_settings \
-                 den_app_import den_app_games_state \
+                 den_app_import den_app_games_state den_app_memory_deck \
                  den_gaps \
                  den_prefs den_prefs_settings den_prefs_queue \
-                 den_prefs_records den_prefs_import \
+                 den_prefs_records den_prefs_import den_prefs_otg \
                  den_usb_bridge den_storage \
                  den_library_bridge den_library_sidecar den_library_lyrics \
                  den_library_spoken den_library_playlists den_library_windows \
@@ -144,10 +144,14 @@ FW_UI_SRC := shared/ui/den_ui_frame.c shared/ui/den_ui_battery.c \
              shared/ui/den_ui_sync.c shared/ui/den_ui_error.c \
              shared/ui/den_ui_games.c shared/ui/den_ui_game2048.c \
              shared/ui/den_ui_sudoku.c shared/ui/den_ui_chess.c shared/ui/den_ui_music_game.c \
+             shared/ui/den_ui_solitaire.c shared/ui/den_ui_minesweeper.c shared/ui/den_ui_othello.c \
+             shared/ui/den_ui_snake.c shared/ui/den_ui_connect4.c \
+             shared/ui/den_ui_tetris.c shared/ui/den_ui_memory.c \
              shared/ui/den_ui_router.c \
              shared/ui/den_ui_router_stack.c shared/ui/den_ui_router_settings.c \
              shared/ui/den_ui_router_library.c shared/ui/den_ui_extras.c \
-             shared/ui/den_ui_game_rounds.c shared/ui/den_ui_motion.c \
+             shared/ui/den_ui_game_rounds.c shared/ui/den_ui_game_extra.c \
+             shared/ui/den_ui_motion.c \
              shared/ui/den_ui_transitions.c
 
 # The input service and the wheel it owns. den_wheel.c is the HAL under it;
@@ -180,6 +184,7 @@ FW_AUDIO_SRC := shared/services/audio/den_audio_fixed.c \
                 shared/services/audio/den_audio_ring.c \
                 shared/services/audio/den_audio_eq.c \
                 shared/services/audio/den_audio_rg.c \
+                shared/services/audio/den_audio_speed.c \
                 shared/formats/decoders/den_pcm.c \
                 shared/formats/decoders/den_flac.c \
                 shared/formats/decoders/den_alac.c \

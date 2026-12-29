@@ -14,6 +14,7 @@
 #include "den_library_bridge.h"
 #include "den_model_queue.h"
 #include "den_prefs.h"
+#include "den_prefs_otg.h"
 #include "den_time.h"
 
 den_err den_playback_bridge_start_premiere(den_playback_bridge *bridge)
@@ -48,6 +49,81 @@ den_err den_playback_bridge_pin_current(den_playback_bridge *bridge)
     return den_prefs_log_pin(bridge->app->prefs, bridge->current_hash,
         den_model_playback_elapsed(&bridge->playback),
         bridge->published_spoken ? DEN_PREFS_PIN_FLAG_SPOKEN : 0u);
+}
+
+static den_prefs *pb_otg_prefs(const den_playback_bridge *bridge)
+{
+    return bridge != NULL && bridge->app != NULL ? bridge->app->prefs : NULL;
+}
+
+den_err den_playback_bridge_otg_add(den_playback_bridge *bridge)
+{
+    den_prefs *prefs = pb_otg_prefs(bridge);
+    den_prefs_otg list;
+    den_err err;
+    uint64_t hash;
+
+    if (prefs == NULL || bridge->preview || bridge->current_hash == 0u)
+        return DEN_ERR_STATE;
+    hash = bridge->current_hash; /* The published track owns the audible tail. */
+    err = den_prefs_load_otg(prefs, &list);
+    if (err != DEN_OK)
+        return err;
+    for (uint32_t i = 0u; i < list.count; ++i)
+        if (list.hashes[i] == hash)
+            return DEN_OK;
+    if (list.count == DEN_PREFS_OTG_MAX_TRACKS)
+        return DEN_ERR_FULL;
+    list.hashes[list.count++] = hash;
+    return den_prefs_save_otg(prefs, &list);
+}
+
+den_err den_playback_bridge_otg_play(den_playback_bridge *bridge)
+{
+    den_prefs *prefs = pb_otg_prefs(bridge);
+    den_prefs_otg list;
+    den_model_track tracks[DEN_PREFS_OTG_MAX_TRACKS];
+    uint32_t count = 0u;
+    den_err err;
+
+    if (prefs == NULL || bridge->library == NULL || bridge->preview)
+        return DEN_ERR_STATE;
+    err = den_prefs_load_otg(prefs, &list);
+    if (err != DEN_OK)
+        return err;
+    if (list.count == 0u)
+        return DEN_ERR_UNSUPPORTED;
+    err = den_library_bridge_resolve_hashes(bridge->library, list.hashes,
+                                            list.count, tracks);
+    if (err != DEN_OK)
+        return err;
+    for (uint32_t i = 0u; i < list.count; ++i)
+    {
+        struct den_model_library_track_info info;
+        if (tracks[i] != DEN_MODEL_TRACK_NONE &&
+            den_library_bridge_track_info(bridge->library, tracks[i], &info) == 0 &&
+            (info.flags & DEN_INDEX_FLAG_UNPLAYABLE) == 0u &&
+            info.format > DEN_INDEX_FORMAT_UNKNOWN && info.format <= DEN_INDEX_FORMAT_AAC)
+            tracks[count++] = tracks[i];
+    }
+    if (count == 0u)
+        return DEN_ERR_UNSUPPORTED;
+    err = den_playback_run_start_selected(bridge, tracks, count, 0u, 0u,
+        den_playback_track_is_spoken(bridge, tracks[0], 0u), 0u, 1u, 1u);
+    if (err == DEN_OK)
+        bridge->queue_mixed_spoken = 1u;
+    return err;
+}
+
+den_err den_playback_bridge_otg_clear(den_playback_bridge *bridge)
+{
+    den_prefs *prefs = pb_otg_prefs(bridge);
+    den_prefs_otg list;
+
+    if (prefs == NULL)
+        return DEN_ERR_STATE;
+    list.count = 0u;
+    return den_prefs_save_otg(prefs, &list);
 }
 
 /* The persisted queue record is 8 KiB of hashes (1,024 tracks): file-static

@@ -34,7 +34,8 @@ static void app_import_take_snapshot(den_app *app,
     old->backlight_index = den_ui_router_backlight_index(&app->ui_router);
     old->shuffle = den_ui_router_shuffle(&app->ui_router);
     old->repeat = (uint8_t)den_ui_router_repeat(&app->ui_router);
-    old->volume_limit = den_ui_router_volume_limit(&app->ui_router);
+    old->volume_limit = den_ui_router_volume_limit_level(&app->ui_router);
+    old->playback_speed = den_ui_router_playback_speed(&app->ui_router);
     old->eq_preset = den_ui_router_eq_preset(&app->ui_router);
     old->volume_255 = app->ui_router.now_playing.volume_255;
     old->album_view_list = den_ui_router_album_view_list(&app->ui_router);
@@ -69,7 +70,8 @@ static void app_import_restore_router(den_app *app,
     (void)den_ui_router_set_shuffle(&app->ui_router, old->shuffle);
     (void)den_ui_router_set_repeat(&app->ui_router,
                                    (den_ui_np_repeat)old->repeat);
-    (void)den_ui_router_set_volume_limit(&app->ui_router, old->volume_limit);
+    (void)den_ui_router_set_volume_limit_level(&app->ui_router, old->volume_limit);
+    (void)den_ui_router_set_playback_speed(&app->ui_router, old->playback_speed);
     den_ui_router_set_volume(&app->ui_router, old->volume_255,
                              snapshot->volume_visible);
     (void)den_ui_router_set_album_view_list(&app->ui_router,
@@ -121,7 +123,9 @@ static den_err app_import_apply_router(den_app *app,
     err = den_ui_router_set_repeat(&app->ui_router,
                                    (den_ui_np_repeat)bin->repeat);
     if (err != DEN_OK) goto fail;
-    err = den_ui_router_set_volume_limit(&app->ui_router, bin->volume_limit);
+    err = den_ui_router_set_volume_limit_level(&app->ui_router, bin->volume_limit);
+    if (err != DEN_OK) goto fail;
+    err = den_ui_router_set_playback_speed(&app->ui_router, bin->playback_speed);
     if (err != DEN_OK) goto fail;
     den_ui_router_set_volume(&app->ui_router, bin->volume_255, 0u);
     err = den_ui_router_set_album_view_list(&app->ui_router,
@@ -309,6 +313,9 @@ static den_err app_import_persist_router(den_app *app,
     app_import_first_error(err, &status);
     err = app_import_save_byte(app, den_prefs_save_volume_limit,
                                bin->volume_limit, &app->volume_limit_saved);
+    app_import_first_error(err, &status);
+    err = app_import_save_byte(app, den_prefs_save_playback_speed,
+                               bin->playback_speed, &app->playback_speed_saved);
     app_import_first_error(err, &status);
     err = app_import_save_byte(app, den_prefs_save_eq_preset,
                                den_ui_router_eq_preset(&app->ui_router),

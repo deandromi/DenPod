@@ -30,6 +30,7 @@
 #include "den_model_queue.h"
 #include "den_playback_bridge.h"
 #include "den_prefs.h"
+#include "den_prefs_otg.h"
 #include "den_test.h"
 #include "den_ui_router.h"
 #include "den_wheel.h"
@@ -551,17 +552,28 @@ static int case_prefs_extra_and_import_settings(void)
     CHECK_EQ(f_out.detail, 99u);
     CHECK_EQ(f_out.context, 0xCAFEBABEULL);
 
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_SETTINGS), DEN_OK);
+    CHECK_EQ(den_ui_router_handle_event(&app.ui_router, DEN_UI_INPUT_CENTER), DEN_OK);
+    for (uint32_t i = 0u; i < 5u; ++i)
+        CHECK_EQ(den_ui_router_handle_event(&app.ui_router, DEN_UI_INPUT_WHEEL_CW), DEN_OK);
+    CHECK_EQ(den_ui_router_handle_event(&app.ui_router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(den_ui_router_playback_speed(&app.ui_router), 1u);
+    CHECK_STR(app.ui_router.setting_rows[DEN_UI_ROUTER_ROW_PLAYBACK_SPEED].value, "0.85x");
+
     /* Companion settings.bin import with CRC-32C verification and timestamp dedupe. */
     build_settings_bin(bin, (uint8_t)DEN_UI_ACCENT_BLUE, 2u, 1u,
                        (uint8_t)DEN_UI_NP_REPEAT_ALL, 1u, 0u, 180u, 1u, 1u,
                        (uint8_t)DEN_UI_RG_TRACK, 1u, custom_bands,
                        1700000100ULL);
+    bin[36] = 3u;
+    put_le32(&bin[60], den_crc32c(0u, bin, 60u));
     CHECK_EQ(den_app_import_settings_bin(&app, bin, sizeof bin), DEN_OK);
     CHECK_EQ(den_ui_router_accent(&app.ui_router), DEN_UI_ACCENT_BLUE);
     CHECK_EQ(den_ui_router_backlight_index(&app.ui_router), 2u);
     CHECK_EQ(den_ui_router_shuffle(&app.ui_router), 1u);
     CHECK_EQ(den_ui_router_repeat(&app.ui_router), DEN_UI_NP_REPEAT_ALL);
     CHECK_EQ(den_ui_router_volume_limit(&app.ui_router), 1u);
+    CHECK_EQ(den_ui_router_playback_speed(&app.ui_router), 3u);
     CHECK_EQ(app.ui_router.now_playing.volume_255, 180u);
     CHECK_EQ(den_ui_router_album_view_list(&app.ui_router), 1u);
     CHECK_EQ(den_ui_router_show_format(&app.ui_router), 1u);
@@ -574,6 +586,10 @@ static int case_prefs_extra_and_import_settings(void)
     writes_before = tsm.writes;
     CHECK_EQ(den_app_import_settings_bin(&app, bin, sizeof bin), DEN_OK);
     CHECK_EQ(tsm.writes, writes_before);
+    CHECK_EQ(den_prefs_open_media(&prefs_again, &handle), DEN_OK);
+    CHECK_EQ(den_ui_router_set_playback_speed(&app.ui_router, 0u), DEN_OK);
+    CHECK_EQ(den_app_set_prefs(&app, &prefs_again), DEN_OK);
+    CHECK_EQ(den_ui_router_playback_speed(&app.ui_router), 3u);
 
     /* Corrupt CRC is refused. */
     bin[60] ^= 0x01u;
@@ -1830,6 +1846,72 @@ static int mood_open(void *context, const char *path, den_library_read_fn *read,
     return 0;
 }
 
+static int case_otg_menu_add_play_and_clear(void)
+{
+    den_prefs_otg list;
+    den_model_track first, second, row;
+    uint32_t writes;
+
+    if (boot_full_env(1u) != 0 || open_listening_fixture() != 0)
+        return 1;
+    first = den_library_bridge_find_by_hash(&library, fixture_hash(7u));
+    second = den_library_bridge_find_by_hash(&library, fixture_hash(2u));
+    CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&playback, first, 0u), 1);
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_GAMES), DEN_OK);
+    app.ui_router.games.selected = DEN_UI_EXTRAS_ROWS - 1u;
+    wheel_down(DEN_WHEEL_RAW_CENTRE);
+    wheel_up(DEN_WHEEL_RAW_CENTRE);
+    for (uint32_t i = 0u; i < 6u; ++i)
+        CHECK_EQ(den_ui_router_handle_event(&app.ui_router, DEN_UI_INPUT_WHEEL_CW), DEN_OK);
+    wheel_down(DEN_WHEEL_RAW_CENTRE);
+    wheel_up(DEN_WHEEL_RAW_CENTRE);
+    CHECK_EQ(app.ui_router.listening.page, DEN_UI_LISTENING_OTG);
+    wheel_down(DEN_WHEEL_RAW_CENTRE);
+    wheel_up(DEN_WHEEL_RAW_CENTRE);
+    CHECK_STR(app.ui_router.listening.status, "Saved to On-the-Go");
+    writes = prefs.writes;
+    wheel_down(DEN_WHEEL_RAW_CENTRE);
+    wheel_up(DEN_WHEEL_RAW_CENTRE);
+    CHECK_EQ(prefs.writes, writes);
+    pump_app(1u, 1500001u);
+    CHECK(app.ui_router.listening.status == NULL);
+
+    CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&playback, second, 0u), 1);
+    CHECK_EQ(den_playback_bridge_next(&playback), 1);
+    CHECK_EQ(playback.current_hash, fixture_hash(2u));
+    wheel_down(DEN_WHEEL_RAW_CENTRE);
+    wheel_up(DEN_WHEEL_RAW_CENTRE);
+    CHECK_EQ(den_prefs_load_otg(&prefs, &list), DEN_OK);
+    CHECK_EQ(list.count, 2u);
+    CHECK_EQ(list.hashes[0], fixture_hash(7u));
+    CHECK_EQ(list.hashes[1], fixture_hash(2u));
+    list.hashes[2] = list.hashes[1];
+    list.hashes[1] = UINT64_MAX; /* A removed library track. */
+    list.count = 3u;
+    CHECK_EQ(den_prefs_save_otg(&prefs, &list), DEN_OK);
+    CHECK_EQ(den_ui_router_set_shuffle(&app.ui_router, 1u), DEN_OK);
+    CHECK_EQ(den_ui_router_handle_event(&app.ui_router, DEN_UI_INPUT_WHEEL_CW), DEN_OK);
+    wheel_down(DEN_WHEEL_RAW_CENTRE);
+    wheel_up(DEN_WHEEL_RAW_CENTRE);
+    CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_NOW_PLAYING);
+    CHECK_EQ(playback.current, first);
+    CHECK_EQ(den_model_queue_count(&playback.queue), 2u);
+    CHECK_EQ(den_model_queue_row(&playback.queue, 1u, &row), 1);
+    CHECK_EQ(row, second);
+
+    CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_GAMES), DEN_OK);
+    app.ui_router.extras_page = DEN_UI_EXTRAS_LISTENING;
+    app.ui_router.listening.page = DEN_UI_LISTENING_OTG;
+    app.ui_router.listening.otg_selected = 2u;
+    wheel_down(DEN_WHEEL_RAW_CENTRE);
+    wheel_up(DEN_WHEEL_RAW_CENTRE);
+    CHECK_STR(app.ui_router.listening.status, "On-the-Go cleared");
+    CHECK_EQ(den_prefs_load_otg(&prefs, &list), DEN_OK);
+    CHECK_EQ(list.count, 0u);
+    CHECK_EQ(den_model_queue_count(&playback.queue), 2u);
+    return 0;
+}
+
 static int case_mood_format_and_ranking(void)
 {
     den_model_track tracks[DEN_LIBRARY_MOOD_TRACKS];
@@ -2070,7 +2152,7 @@ static int case_listening_modes_follow_the_audible_track(void)
     CHECK_EQ(den_ui_router_set_repeat(&app.ui_router, DEN_UI_NP_REPEAT_ALL), DEN_OK);
 
     CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_GAMES), DEN_OK);
-    app.ui_router.games.selected = 7u;
+    app.ui_router.games.selected = (uint8_t)(DEN_UI_EXTRAS_ROWS - 1u);
     wheel_down(DEN_WHEEL_RAW_CENTRE);
     wheel_up(DEN_WHEEL_RAW_CENTRE);
     wheel_down(DEN_WHEEL_RAW_CENTRE);
@@ -2120,7 +2202,7 @@ static int case_listening_modes_follow_the_audible_track(void)
     den_playback_bridge_service(&playback);
     CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_ROOT), DEN_OK);
     CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_GAMES), DEN_OK);
-    app.ui_router.games.selected = 7u;
+    app.ui_router.games.selected = (uint8_t)(DEN_UI_EXTRAS_ROWS - 1u);
     wheel_down(DEN_WHEEL_RAW_CENTRE);
     wheel_up(DEN_WHEEL_RAW_CENTRE);
     app.ui_router.listening.selected = 3u;
@@ -2412,6 +2494,8 @@ int main(void)
         { "DNMC full streaming validation and 20-track cap", case_mood_streams_and_caps_the_queue },
         { "Mood Compass launches a ranked queue and handles missing data",
           case_mood_selector_launches_and_handles_unavailable },
+        { "On-the-Go menu adds uniquely, plays in order and clears its saved list",
+          case_otg_menu_add_play_and_clear },
         { "liner note sidecar bounds, UTF-8 and audible track changes",
           case_liner_sidecar_loads_and_tracks_playback },
         { "blind reveal, album premiere and memory pins follow playback",

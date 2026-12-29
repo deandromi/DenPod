@@ -13,11 +13,20 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "den_crc32c.h"
 #include "den_prefs.h"
+#include "den_prefs_otg.h"
 #include "den_state_log.h"
 #include "den_test.h"
+#include "den_ui_connect4.h"
 #include "den_ui_frame.h"
+#include "den_ui_memory.h"
+#include "den_ui_minesweeper.h"
 #include "den_ui_now_playing.h"
+#include "den_ui_othello.h"
+#include "den_ui_snake.h"
+#include "den_ui_solitaire.h"
+#include "den_ui_tetris.h"
 #include "state_media.h"
 
 static den_prefs prefs;
@@ -520,6 +529,104 @@ static int case_null_arguments(void)
     return 0;
 }
 
+static int case_audio_preferences_and_settings_bin(void)
+{
+    struct den_state_media medium = tsm_handle();
+    uint8_t bytes[DEN_PREFS_SETTINGS_BIN_BYTES] = { 'D', 'N', 'S', 'T', 1u };
+    den_prefs_settings_bin out;
+    uint8_t value;
+
+    if (formatted_store() != 0)
+        return 1;
+    CHECK_EQ(den_prefs_load_playback_speed(&prefs, &value), DEN_ERR_STATE);
+    CHECK_EQ(den_prefs_save_playback_speed(&prefs, 4u), DEN_OK);
+    CHECK_EQ(den_prefs_save_playback_speed(&prefs, 5u), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_save_volume_limit(&prefs, 5u), DEN_OK);
+    CHECK_EQ(den_prefs_save_volume_limit(&prefs, 6u), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_open_media(&prefs_again, &medium), DEN_OK);
+    CHECK_EQ(den_prefs_load_playback_speed(&prefs_again, &value), DEN_OK);
+    CHECK_EQ(value, 4u);
+    CHECK_EQ(den_prefs_load_volume_limit(&prefs_again, &value), DEN_OK);
+    CHECK_EQ(value, 5u);
+
+    bytes[12] = 1u;
+    den_prefs_put32(&bytes[60], den_crc32c(0u, bytes, 60u));
+    CHECK_EQ(den_prefs_decode_settings_bin(bytes, sizeof bytes, &out), DEN_OK);
+    CHECK_EQ(out.playback_speed, 0u);
+    CHECK_EQ(out.volume_limit, 1u);
+
+    bytes[36] = 4u;
+    den_prefs_put32(&bytes[60], den_crc32c(0u, bytes, 60u));
+    CHECK_EQ(den_prefs_decode_settings_bin(bytes, sizeof bytes, &out), DEN_OK);
+    CHECK_EQ(out.playback_speed, 4u);
+    CHECK_EQ(out.volume_limit, 1u);
+
+    bytes[36] = 5u;
+    den_prefs_put32(&bytes[60], den_crc32c(0u, bytes, 60u));
+    CHECK_EQ(den_prefs_decode_settings_bin(bytes, sizeof bytes, &out), DEN_ERR_ARGUMENT);
+    CHECK_EQ(out.playback_speed, 4u);
+    bytes[36] = 0u;
+    bytes[12] = 2u;
+    den_prefs_put32(&bytes[60], den_crc32c(0u, bytes, 60u));
+    CHECK_EQ(den_prefs_decode_settings_bin(bytes, sizeof bytes, &out), DEN_ERR_ARGUMENT);
+    CHECK_EQ(out.volume_limit, 1u);
+    return 0;
+}
+
+static den_state_status verify_otg_layout(void *context, uint16_t type,
+                                          uint32_t key, const void *payload,
+                                          uint32_t length)
+{
+    static const uint8_t prefix[] = {
+        1u, 0u, 0u, 0u, 120u, 0u, 0u, 0u,
+        0x01u, 0x23u, 0x45u, 0x67u, 0x89u, 0xabu, 0xcdu, 0xefu
+    };
+    uint8_t *matched = context;
+
+    if (type == 10u && key == 1u && length == 968u &&
+        memcmp(payload, prefix, sizeof prefix) == 0)
+        *matched = 1u;
+    return DEN_STATE_OK;
+}
+
+static int case_otg_wire_layout_and_clear(void)
+{
+    struct den_state_media medium = tsm_handle();
+    den_prefs_otg list, out;
+    const uint8_t bad_version[8] = { 2u };
+    uint8_t matched = 0u;
+
+    if (formatted_store() != 0)
+        return 1;
+    CHECK_EQ(den_prefs_load_otg(&prefs, &out), DEN_OK);
+    CHECK_EQ(out.count, 0u);
+    list.count = DEN_PREFS_OTG_MAX_TRACKS;
+    for (uint32_t i = 0u; i < list.count; ++i)
+        list.hashes[i] = 0xefcdab8967452301ull + i;
+    CHECK_EQ(den_prefs_save_otg(&prefs, &list), DEN_OK);
+    CHECK_EQ(den_prefs_read_log(&prefs, verify_otg_layout, &matched), DEN_OK);
+    CHECK_EQ(matched, 1u);
+    CHECK_EQ(den_prefs_open_media(&prefs_again, &medium), DEN_OK);
+    CHECK_EQ(den_prefs_load_otg(&prefs_again, &out), DEN_OK);
+    CHECK_EQ(out.count, list.count);
+    for (uint32_t i = 0u; i < list.count; ++i)
+        CHECK_EQ(out.hashes[i], list.hashes[i]);
+
+    list.count++;
+    CHECK_EQ(den_prefs_save_otg(&prefs_again, &list), DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_append(&prefs_again, DEN_PREFS_TYPE_OTG, DEN_PREFS_KEY_OTG,
+                             bad_version, sizeof bad_version), DEN_OK);
+    CHECK_EQ(den_prefs_load_otg(&prefs_again, &out), DEN_ERR_STATE);
+    CHECK_EQ(out.count, DEN_PREFS_OTG_MAX_TRACKS);
+
+    list.count = 0u;
+    CHECK_EQ(den_prefs_save_otg(&prefs_again, &list), DEN_OK);
+    CHECK_EQ(den_prefs_open_media(&prefs, &medium), DEN_OK);
+    CHECK_EQ(den_prefs_load_otg(&prefs, &out), DEN_OK);
+    CHECK_EQ(out.count, 0u);
+    return 0;
+}
+
 static int case_brightness_and_settings_bin_byte23(void)
 {
     struct den_state_media handle = tsm_handle();
@@ -855,6 +962,250 @@ static int case_game_snapshots_round_trip(void)
     CHECK_EQ(den_prefs_load_game_sudoku(&prefs, NULL), DEN_ERR_ARGUMENT);
     CHECK_EQ(den_prefs_save_game_sudoku(NULL, &gs), DEN_ERR_ARGUMENT);
     CHECK_EQ(den_prefs_save_game_sudoku(&prefs, NULL), DEN_ERR_ARGUMENT);
+    return 0;
+}
+
+/* --- the three click-wheel game snapshots (keys 7..9) ---------------------- */
+
+static int case_wheel_game_snapshots_round_trip(void)
+{
+    struct den_state_media handle = tsm_handle();
+    den_ui_solitaire sol;
+    den_ui_minesweeper mines;
+    den_ui_othello othello;
+    den_ui_solitaire_snapshot sol_snap, sol_out;
+    den_ui_minesweeper_snapshot mines_snap, mines_out;
+    den_ui_othello_snapshot ot_snap, ot_out;
+
+    if (formatted_store() != 0)
+        return 1;
+
+    /* Nothing stored yet: every load refuses. */
+    CHECK_EQ(den_prefs_load_solitaire(&prefs, (uint8_t *)&sol_out,
+                                      (uint32_t)sizeof sol_out),
+             DEN_ERR_STATE);
+    CHECK_EQ(den_prefs_load_minesweeper(&prefs, (uint8_t *)&mines_out,
+                                        (uint32_t)sizeof mines_out),
+             DEN_ERR_STATE);
+    CHECK_EQ(den_prefs_load_othello(&prefs, (uint8_t *)&ot_out,
+                                    (uint32_t)sizeof ot_out),
+             DEN_ERR_STATE);
+
+    /* Play each game a little, then export. */
+    den_ui_solitaire_init(&sol, 42u);
+    sol.draw_three = 1u;
+    den_ui_solitaire_press_center(&sol); /* draw from the stock */
+    den_ui_solitaire_export(&sol, &sol_snap);
+
+    den_ui_minesweeper_init(&mines, 7u);
+    (void)den_ui_minesweeper_set_difficulty(&mines, DEN_UI_MINES_MEDIUM);
+    mines.cursor = 13u;
+    den_ui_minesweeper_press_center(&mines); /* first click: mines placed */
+    den_ui_minesweeper_export(&mines, &mines_snap);
+
+    den_ui_othello_init(&othello, 5u);
+    (void)den_ui_othello_set_opponent(&othello, DEN_UI_OTHELLO_MEDIUM);
+    den_ui_othello_press_center(&othello); /* Black, then the AI answers */
+    den_ui_othello_export(&othello, &ot_snap);
+
+    CHECK_EQ(den_prefs_save_solitaire(&prefs, (const uint8_t *)&sol_snap,
+                                      (uint32_t)sizeof sol_snap), DEN_OK);
+    CHECK_EQ(den_prefs_save_minesweeper(&prefs, (const uint8_t *)&mines_snap,
+                                        (uint32_t)sizeof mines_snap), DEN_OK);
+    CHECK_EQ(den_prefs_save_othello(&prefs, (const uint8_t *)&ot_snap,
+                                    (uint32_t)sizeof ot_snap), DEN_OK);
+
+    /* A second handle on the same medium, as the next boot sees it. */
+    CHECK_EQ(den_prefs_open_media(&prefs_again, &handle), DEN_OK);
+    memset(&sol_out, 0, sizeof sol_out);
+    memset(&mines_out, 0, sizeof mines_out);
+    memset(&ot_out, 0, sizeof ot_out);
+    CHECK_EQ(den_prefs_load_solitaire(&prefs_again, (uint8_t *)&sol_out,
+                                      (uint32_t)sizeof sol_out), DEN_OK);
+    CHECK_EQ(den_prefs_load_minesweeper(&prefs_again, (uint8_t *)&mines_out,
+                                        (uint32_t)sizeof mines_out), DEN_OK);
+    CHECK_EQ(den_prefs_load_othello(&prefs_again, (uint8_t *)&ot_out,
+                                    (uint32_t)sizeof ot_out), DEN_OK);
+    CHECK(memcmp(&sol_out, &sol_snap, sizeof sol_snap) == 0);
+    CHECK(memcmp(&mines_out, &mines_snap, sizeof mines_snap) == 0);
+    CHECK(memcmp(&ot_out, &ot_snap, sizeof ot_snap) == 0);
+
+    /* The restored snapshots validate through the UI modules. */
+    {
+        den_ui_solitaire sol2;
+        den_ui_minesweeper mines2;
+        den_ui_othello ot2;
+        den_ui_solitaire_init(&sol2, 1u);
+        den_ui_minesweeper_init(&mines2, 1u);
+        den_ui_othello_init(&ot2, 1u);
+        CHECK_EQ(den_ui_solitaire_restore(&sol2, &sol_out), 1u);
+        CHECK_EQ(den_ui_minesweeper_restore(&mines2, &mines_out), 1u);
+        CHECK_EQ(den_ui_othello_restore(&ot2, &ot_out), 1u);
+        CHECK_EQ(sol2.draw_three, 1u);
+        CHECK_EQ(mines2.difficulty, (uint8_t)DEN_UI_MINES_MEDIUM);
+        CHECK_EQ(mines2.started, 1u);
+        CHECK_EQ(ot2.opponent, (uint8_t)DEN_UI_OTHELLO_MEDIUM);
+    }
+
+    /* Wrong length is refused. */
+    CHECK_EQ(den_prefs_save_solitaire(&prefs, (const uint8_t *)&sol_snap,
+                                      (uint32_t)sizeof sol_snap - 1u),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_load_solitaire(&prefs, (uint8_t *)&sol_out,
+                                      (uint32_t)sizeof sol_out - 1u),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_save_minesweeper(&prefs, (const uint8_t *)&mines_snap,
+                                        (uint32_t)sizeof mines_snap + 1u),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_load_othello(&prefs, (uint8_t *)&ot_out,
+                                    (uint32_t)sizeof ot_out + 1u),
+             DEN_ERR_ARGUMENT);
+
+    /* NULL arguments are refused. */
+    CHECK_EQ(den_prefs_load_solitaire(NULL, (uint8_t *)&sol_out,
+                                      (uint32_t)sizeof sol_out),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_save_solitaire(&prefs, NULL,
+                                      (uint32_t)sizeof sol_snap),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_load_minesweeper(NULL, (uint8_t *)&mines_out,
+                                        (uint32_t)sizeof mines_out),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_save_othello(NULL, (const uint8_t *)&ot_snap,
+                                    (uint32_t)sizeof ot_snap),
+             DEN_ERR_ARGUMENT);
+    return 0;
+}
+
+/* --- the four post-Othello game snapshots (keys 10..13) ------------------- */
+
+static int case_extra_game_snapshots_round_trip(void)
+{
+    struct den_state_media handle = tsm_handle();
+    den_ui_snake snake;
+    den_ui_connect4 connect4;
+    den_ui_tetris tetris;
+    den_ui_memory memory;
+    den_ui_snake_snapshot snake_snap, snake_out;
+    den_ui_connect4_snapshot c4_snap, c4_out;
+    den_ui_tetris_snapshot tet_snap, tet_out;
+    den_ui_memory_snapshot mem_snap, mem_out;
+
+    if (formatted_store() != 0)
+        return 1;
+
+    /* Nothing stored yet: every load refuses. */
+    CHECK_EQ(den_prefs_load_snake(&prefs, (uint8_t *)&snake_out,
+                                  (uint32_t)sizeof snake_out),
+             DEN_ERR_STATE);
+    CHECK_EQ(den_prefs_load_connect4(&prefs, (uint8_t *)&c4_out,
+                                     (uint32_t)sizeof c4_out),
+             DEN_ERR_STATE);
+    CHECK_EQ(den_prefs_load_tetris(&prefs, (uint8_t *)&tet_out,
+                                   (uint32_t)sizeof tet_out),
+             DEN_ERR_STATE);
+    CHECK_EQ(den_prefs_load_memory(&prefs, (uint8_t *)&mem_out,
+                                   (uint32_t)sizeof mem_out),
+             DEN_ERR_STATE);
+
+    /* Play each game a little, then export. */
+    den_ui_snake_init(&snake, 42u);
+    (void)den_ui_snake_set_wrap(&snake, 1u);
+    den_ui_snake_wheel(&snake, 1);
+    (void)den_ui_snake_tick(&snake, 200u);
+    den_ui_snake_export(&snake, &snake_snap);
+
+    den_ui_connect4_init(&connect4, 7u);
+    (void)den_ui_connect4_set_opponent(&connect4, DEN_UI_CONNECT4_MEDIUM);
+    den_ui_connect4_press_center(&connect4);
+    den_ui_connect4_export(&connect4, &c4_snap);
+
+    den_ui_tetris_init(&tetris, 5u);
+    (void)den_ui_tetris_set_ghost(&tetris, 0u);
+    den_ui_tetris_wheel(&tetris, -1);
+    (void)den_ui_tetris_tick(&tetris, 500u);
+    den_ui_tetris_export(&tetris, &tet_snap);
+
+    den_ui_memory_init(&memory, 11u);
+    (void)den_ui_memory_set_mode(&memory, DEN_UI_MEMORY_MODE_12);
+    den_ui_memory_press_center(&memory);
+    den_ui_memory_export(&memory, &mem_snap);
+
+    CHECK_EQ(den_prefs_save_snake(&prefs, (const uint8_t *)&snake_snap,
+                                  (uint32_t)sizeof snake_snap), DEN_OK);
+    CHECK_EQ(den_prefs_save_connect4(&prefs, (const uint8_t *)&c4_snap,
+                                     (uint32_t)sizeof c4_snap), DEN_OK);
+    CHECK_EQ(den_prefs_save_tetris(&prefs, (const uint8_t *)&tet_snap,
+                                   (uint32_t)sizeof tet_snap), DEN_OK);
+    CHECK_EQ(den_prefs_save_memory(&prefs, (const uint8_t *)&mem_snap,
+                                   (uint32_t)sizeof mem_snap), DEN_OK);
+
+    /* A second handle on the same medium, as the next boot sees it. */
+    CHECK_EQ(den_prefs_open_media(&prefs_again, &handle), DEN_OK);
+    memset(&snake_out, 0, sizeof snake_out);
+    memset(&c4_out, 0, sizeof c4_out);
+    memset(&tet_out, 0, sizeof tet_out);
+    memset(&mem_out, 0, sizeof mem_out);
+    CHECK_EQ(den_prefs_load_snake(&prefs_again, (uint8_t *)&snake_out,
+                                  (uint32_t)sizeof snake_out), DEN_OK);
+    CHECK_EQ(den_prefs_load_connect4(&prefs_again, (uint8_t *)&c4_out,
+                                     (uint32_t)sizeof c4_out), DEN_OK);
+    CHECK_EQ(den_prefs_load_tetris(&prefs_again, (uint8_t *)&tet_out,
+                                   (uint32_t)sizeof tet_out), DEN_OK);
+    CHECK_EQ(den_prefs_load_memory(&prefs_again, (uint8_t *)&mem_out,
+                                   (uint32_t)sizeof mem_out), DEN_OK);
+    CHECK(memcmp(&snake_out, &snake_snap, sizeof snake_snap) == 0);
+    CHECK(memcmp(&c4_out, &c4_snap, sizeof c4_snap) == 0);
+    CHECK(memcmp(&tet_out, &tet_snap, sizeof tet_snap) == 0);
+    CHECK(memcmp(&mem_out, &mem_snap, sizeof mem_snap) == 0);
+
+    /* The restored snapshots validate through the UI modules. */
+    {
+        den_ui_snake snake2;
+        den_ui_connect4 c42;
+        den_ui_tetris tet2;
+        den_ui_memory mem2;
+        den_ui_snake_init(&snake2, 1u);
+        den_ui_connect4_init(&c42, 1u);
+        den_ui_tetris_init(&tet2, 1u);
+        den_ui_memory_init(&mem2, 1u);
+        CHECK_EQ(den_ui_snake_restore(&snake2, &snake_out), 1u);
+        CHECK_EQ(den_ui_connect4_restore(&c42, &c4_out), 1u);
+        CHECK_EQ(den_ui_tetris_restore(&tet2, &tet_out), 1u);
+        CHECK_EQ(den_ui_memory_restore(&mem2, &mem_out), 1u);
+        CHECK_EQ(snake2.wrap_walls, 1u);
+        CHECK_EQ(c42.opponent, (uint8_t)DEN_UI_CONNECT4_MEDIUM);
+        CHECK_EQ(tet2.ghost, 0u);
+        CHECK_EQ(mem2.mode, (uint8_t)DEN_UI_MEMORY_MODE_12);
+    }
+
+    /* Wrong length is refused. */
+    CHECK_EQ(den_prefs_save_snake(&prefs, (const uint8_t *)&snake_snap,
+                                  (uint32_t)sizeof snake_snap - 1u),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_load_connect4(&prefs, (uint8_t *)&c4_out,
+                                     (uint32_t)sizeof c4_out + 1u),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_save_tetris(&prefs, (const uint8_t *)&tet_snap,
+                                   (uint32_t)sizeof tet_snap - 1u),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_load_memory(&prefs, (uint8_t *)&mem_out,
+                                   (uint32_t)sizeof mem_out + 1u),
+             DEN_ERR_ARGUMENT);
+
+    /* NULL arguments are refused. */
+    CHECK_EQ(den_prefs_load_snake(NULL, (uint8_t *)&snake_out,
+                                  (uint32_t)sizeof snake_out),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_save_connect4(&prefs, NULL,
+                                     (uint32_t)sizeof c4_snap),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_load_tetris(NULL, (uint8_t *)&tet_out,
+                                   (uint32_t)sizeof tet_out),
+             DEN_ERR_ARGUMENT);
+    CHECK_EQ(den_prefs_save_memory(NULL, (const uint8_t *)&mem_snap,
+                                   (uint32_t)sizeof mem_snap),
+             DEN_ERR_ARGUMENT);
     return 0;
 }
 
@@ -1296,6 +1647,10 @@ int main(void)
         { "a corrupt log is not reformatted", case_corrupt_log_is_not_reformatted },
         { "the backlight index round-trips", case_backlight_round_trips },
         { "the five new settings round-trip", case_settings_round_trip },
+        { "speed and limit survive reboot and DNST byte 12 stays boolean",
+          case_audio_preferences_and_settings_bin },
+        { "On-the-Go records keep 120 hashes, refuse a bad version and clear",
+          case_otg_wire_layout_and_clear },
         { "brightness and settings.bin byte 23 round-trip and refuse >4",
           case_brightness_and_settings_bin_byte23 },
         { "sleep timer round-trips and settings.bin byte 32 refuses the rest",
@@ -1305,6 +1660,10 @@ int main(void)
         { "sleep album flag round-trips", case_sleep_album_flag_round_trips },
         { "game snapshots round-trip across a reboot",
           case_game_snapshots_round_trip },
+        { "wheel game snapshots round-trip across a reboot",
+          case_wheel_game_snapshots_round_trip },
+        { "extra game snapshots round-trip across a reboot",
+          case_extra_game_snapshots_round_trip },
         { "a resume position is per track, not per key word",
           case_resume_round_trips_and_does_not_collide },
         { "a scrobble round-trips", case_scrobble_round_trips },

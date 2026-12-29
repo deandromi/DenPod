@@ -247,7 +247,9 @@ struct den_app
     uint8_t              brightness_saved; /* Brightness index last loaded/persisted */
     uint8_t              shuffle_saved; /* §4.7 row 4, 0 or 1 */
     uint8_t              repeat_saved;  /* §4.4's repeat word */
-    uint8_t              volume_limit_saved; /* §4.7 row 6, 0 or 1 */
+    uint8_t              volume_limit_saved; /* §4.7 row 6, level 0..5 */
+    uint8_t              playback_speed_saved;
+    den_time_t           otg_notice_until;
     uint8_t              eq_preset_saved;    /* §4.4's preset index */
     uint8_t              volume_saved;       /* §4.4's knob, 0..255 */
     uint8_t              battery_always_visible_saved; /* header icon, 0 or 1 */
@@ -262,6 +264,8 @@ struct den_app
      * so a pass compares bytes and appends only when a move changed a game. */
     uint8_t              game_options_saved;
     den_time_t           game_frame_at;
+    den_time_t           game_tick_at;   /* last real-time game tick, us */
+    uint8_t              memory_deck_bound; /* Cover Memory deck is bound */
     uint8_t              game2048_saved_valid;
     uint8_t              game2048_tiles_saved[16];
     uint32_t             game2048_score_saved;
@@ -276,6 +280,24 @@ struct den_app
     uint8_t              sudoku_cursor_saved;
     uint8_t              sudoku_puzzle_saved;
     uint8_t              sudoku_solved_saved;
+    /* The three click-wheel games keep their last snapshot bytes here, so a
+     * pass compares bytes and appends only when a move changed the game. */
+    uint8_t              solitaire_saved_valid;
+    uint8_t              solitaire_saved[220];
+    uint8_t              minesweeper_saved_valid;
+    uint8_t              minesweeper_saved[111];
+    uint8_t              othello_saved_valid;
+    uint8_t              othello_saved[76];
+    /* The four post-Othello games keep their last snapshot bytes the same
+     * way: export, byte-compare, append only on change. */
+    uint8_t              snake_saved_valid;
+    uint8_t              snake_saved[320];
+    uint8_t              connect4_saved_valid;
+    uint8_t              connect4_saved[59];
+    uint8_t              tetris_saved_valid;
+    uint8_t              tetris_saved[233];
+    uint8_t              memory_saved_valid;
+    uint8_t              memory_saved[36];
     den_time_t           play_down_at;
     den_time_t           centre_down_at;
     den_time_t           prev_down_at;

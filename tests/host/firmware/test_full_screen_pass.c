@@ -461,7 +461,14 @@ static int case_all_screens(void)
         DEN_UI_SCREEN_SUDOKU,
         DEN_UI_SCREEN_NEEDLE,
         DEN_UI_SCREEN_CHESS,
-        DEN_UI_SCREEN_TIMELINE
+        DEN_UI_SCREEN_TIMELINE,
+        DEN_UI_SCREEN_SOLITAIRE,
+        DEN_UI_SCREEN_MINESWEEPER,
+        DEN_UI_SCREEN_OTHELLO,
+        DEN_UI_SCREEN_SNAKE,
+        DEN_UI_SCREEN_CONNECT4,
+        DEN_UI_SCREEN_TETRIS,
+        DEN_UI_SCREEN_MEMORY
     };
     uint32_t i;
     uint32_t mismatches = 0u;
