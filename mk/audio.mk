@@ -53,17 +53,19 @@ AUDIO_BUILD  := build/audio
 # build that changes when somebody saves a draft.
 AUDIO_SRC    := $(AUDIO_DIR)/den_audio_fixed.c $(AUDIO_DIR)/den_audio_ring.c \
                 $(AUDIO_DIR)/den_audio_eq.c $(AUDIO_DIR)/den_audio_rg.c \
+                $(AUDIO_DIR)/den_audio_speed.c \
                 $(AUDIO_DECODERS)/den_pcm.c \
                 $(AUDIO_DECODERS)/den_flac.c $(AUDIO_DECODERS)/den_alac.c \
                 $(AUDIO_DECODERS)/den_m4a.c \
                 $(AUDIO_DECODERS)/m4a/den_m4a_atom.c \
                 $(AUDIO_DECODERS)/den_wav.c $(AUDIO_DECODERS)/den_aiff.c \
                 $(AUDIO_DECODERS)/den_mp3.c $(AUDIO_DECODERS)/den_aac.c
-AUDIO_UNITS  := den_audio_fixed den_audio_ring den_audio_eq den_audio_rg \
+AUDIO_UNITS  := den_audio_fixed den_audio_ring den_audio_eq den_audio_rg den_audio_speed \
                 den_pcm den_flac den_alac den_m4a den_m4a_atom den_wav \
                 den_aiff den_mp3 den_aac
 AUDIO_HEADS  := $(AUDIO_DIR)/den_audio_fixed.h $(AUDIO_DIR)/den_audio_ring.h \
                 $(AUDIO_DIR)/den_audio_eq.h $(AUDIO_DIR)/den_audio_rg.h \
+                $(AUDIO_DIR)/den_audio_speed.h \
                 $(AUDIO_DECODERS)/den_decode.h $(AUDIO_DECODERS)/den_pcm.h \
                 $(AUDIO_DECODERS)/den_flac.h $(AUDIO_DECODERS)/den_alac.h \
                 $(AUDIO_DECODERS)/den_m4a.h \
@@ -117,7 +119,7 @@ AUDIO_TESTS_C := $(AUDIO_TESTS)/test_fixed.c \
                  $(AUDIO_TESTS)/test_flac.c $(AUDIO_TESTS)/test_alac.c \
                  $(AUDIO_TESTS)/test_wav.c $(AUDIO_TESTS)/test_aiff.c \
                  $(AUDIO_TESTS)/test_mp3.c $(AUDIO_TESTS)/test_aac.c \
-                 $(AUDIO_TESTS)/test_seek.c
+                 $(AUDIO_TESTS)/test_seek.c $(AUDIO_TESTS)/test_speed.c
 AUDIO_TESTS_BIN := $(patsubst $(AUDIO_TESTS)/%.c,$(AUDIO_BUILD)/%,$(AUDIO_TESTS_C))
 
 # --- what this fragment contributes to the root build ---------------------

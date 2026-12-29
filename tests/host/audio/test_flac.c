@@ -958,6 +958,60 @@ static int test_refuses_36bit_total_samples(void)
     return 0;
 }
 
+/* The 4.5M-iteration ASan+UBSan campaign found a signed-integer-overflow in
+ * den_flac_decode_subframe_lpc's 32-bit accumulator (den_flac.c:783): a
+ * crafted LPC subframe whose coefficient products sum past INT32_MAX. The
+ * accumulator now wraps in unsigned, which is the two's-complement wrap
+ * -fwrapv gave the signed original. This is the minimized 78-byte
+ * reproducer; under -fsanitize=undefined -fno-sanitize-recover=all the old
+ * code aborts here, the fixed code decodes or refuses without UB. */
+static int test_lpc_accumulator_overflow_reproducer(void)
+{
+    static const uint8_t repro[] = {
+        0x66, 0x4c, 0x61, 0x43, 0x80, 0x00, 0x00, 0x22, 0x00, 0x10, 0x00, 0x10,
+        0x00, 0x00, 0x2a, 0x00, 0x00, 0x2a, 0x0a, 0xc4, 0x40, 0xf0, 0x00, 0x00,
+        0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xf8, 0x69, 0x08, 0x00, 0x0f,
+        0x30, 0x48, 0xa9, 0x08, 0x71, 0xc5, 0x38, 0xce, 0xab, 0xe3, 0xf7, 0x68,
+        0xc2, 0x10, 0x7e, 0xd3, 0x5e, 0xf5, 0xbf, 0x26, 0xe1, 0xc0, 0x33, 0x86,
+        0xd7, 0xe4, 0x88, 0x5b, 0x0f, 0x75
+    };
+    static den_flac decoder;
+    static int16_t out[2u * 4096u];
+    uint32_t pos = 0u;
+    uint32_t guard = 0u;
+
+    den_flac_init(&decoder);
+    while ((pos < (uint32_t)sizeof(repro)) && (guard++ < 256u))
+    {
+        uint32_t consumed = 0u;
+        uint32_t pairs = 0u;
+        int32_t st = den_flac_feed(&decoder, repro + pos,
+                                   (uint32_t)sizeof(repro) - pos, &consumed);
+        if (consumed > (uint32_t)sizeof(repro) - pos)
+        {
+            fprintf(stderr, "  repro: feed consumed past the window\n");
+            return 1;
+        }
+        pos += consumed;
+        while (den_flac_pull(&decoder, out, 4096u, &pairs) == 1)
+        {
+            /* drain */;
+        }
+        if ((st == DEN_FLAC_DONE) || (st < 0))
+        {
+            break;
+        }
+        if ((st == DEN_FLAC_OK) && (consumed == 0u) && (pairs == 0u))
+        {
+            fprintf(stderr, "  repro: OK with no progress\n");
+            return 1;
+        }
+    }
+    den_flac_finish(&decoder);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     static const struct den_test_case cases[] = {
@@ -975,6 +1029,8 @@ int main(int argc, char **argv)
         { "init is fresh", test_init_is_fresh },
         { "refuses 36-bit total_samples above 32 bits",
           test_refuses_36bit_total_samples },
+        { "LPC accumulator signed-overflow reproducer",
+          test_lpc_accumulator_overflow_reproducer },
     };
 
     if (argc > 1)

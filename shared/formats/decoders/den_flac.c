@@ -695,9 +695,9 @@ static int32_t den_flac_decode_subframe_fixed(den_flac_frame *s, int32_t *decode
 }
 
 /* The wide LPC filter: 64-bit accumulation, the reference the assembly
- * kernels in Rockbox are held against. With -fwrapv a pathological stream
- * wraps rather than invoking undefined behaviour; a valid stream's sum
- * stays far inside 64 bits. */
+ * kernels in Rockbox are held against. The sum stays far inside 64 bits on
+ * any stream, valid or not; the final add to the sample wraps in unsigned,
+ * the same two's-complement wrap -fwrapv gave the signed original. */
 static void den_flac_lpc_32(int32_t *decoded, const int32_t *coeffs,
                             int32_t pred_order, int32_t qlevel, int32_t len)
 {
@@ -714,7 +714,8 @@ static void den_flac_lpc_32(int32_t *decoded, const int32_t *coeffs,
         {
             sum += (int64_t)coeffs[pred_order - j - 1] * decoded[j];
         }
-        decoded[j] += (int32_t)(sum >> qlevel);
+        decoded[j] = (int32_t)((uint32_t)decoded[j] +
+                               (uint32_t)(int32_t)(sum >> qlevel));
     }
 }
 
@@ -768,23 +769,25 @@ static int32_t den_flac_decode_subframe_lpc(den_flac_frame *s, int32_t *decoded,
      * channel, and it is what decides whether the sum fits in 32 bits. */
     if ((bps + coeff_prec + den_flac_log2((uint32_t)pred_order)) <= 32)
     {
-        /* The accumulator is SIGNED, as upstream declares it: the products
-         * and the accumulation wrap (hardening), but the final shift must
-         * be an arithmetic one, or a negative sum truncates the wrong way
-         * and the predictor runs away. Found by the corpus, at the first
-         * frame whose sum went negative. */
-        int32_t sum;
+        /* The accumulator wraps in unsigned, which is the two's-complement
+         * wrap -fwrapv gave the signed original, now written so C99 defines
+         * it without the flag (the fuzz build does not use -fwrapv). The
+         * final shift must still be arithmetic on the signed interpretation,
+         * or a negative sum truncates the wrong way and the predictor runs
+         * away. Found by the corpus, at the first frame whose sum went
+         * negative. */
+        uint32_t sum;
 
         for (i = pred_order; i < (int32_t)s->blocksize; i++)
         {
-            sum = 0;
+            sum = 0u;
             for (j = 0; j < pred_order; j++)
             {
-                sum += (int32_t)((uint32_t)coeffs[j] *
-                                 (uint32_t)decoded[i - j - 1]);
+                sum += (uint32_t)coeffs[j] *
+                       (uint32_t)decoded[i - j - 1];
             }
             decoded[i] = (int32_t)((uint32_t)decoded[i] +
-                                   (uint32_t)(sum >> qlevel));
+                                   (uint32_t)((int32_t)sum >> qlevel));
         }
     }
     else

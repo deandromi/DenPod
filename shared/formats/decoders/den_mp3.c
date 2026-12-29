@@ -324,10 +324,26 @@ static den_mp3_impl *den_mp3_impl_of(den_mp3 *m)
                         (1L << (DENMAD_F_SCALEBITS - 1))) >> DENMAD_F_SCALEBITS))
 
 /* fixed.h's default accumulate macros, which are what FPM_64BIT selects:
- * every product is rounded to the scale in force and summed in 32 bits. */
+ * every product is rounded to the scale in force and summed in 32 bits.
+ *
+ * The accumulate and negate wrap in unsigned: that is the two's-complement
+ * wrap -fwrapv gave the signed originals on the device build, now written
+ * so C99 defines it without the flag (the fuzz build does not use -fwrapv,
+ * and UBSan there flags every signed overflow). DENMAD_F_ADD/SUB/NEG are
+ * the same wrap for the butterfly add/sub/neg that the IMDCT and alias
+ * reduction write inline rather than through these macros. */
+#define DENMAD_F_ADD(x, y) \
+    ((den_mad_fixed_t)((uint32_t)(x) + (uint32_t)(y)))
+#define DENMAD_F_SUB(x, y) \
+    ((den_mad_fixed_t)((uint32_t)(x) - (uint32_t)(y)))
+#define DENMAD_F_NEG(x) \
+    ((den_mad_fixed_t)(0u - (uint32_t)(x)))
 #define DENMAD_F_ML0(hi, lo, x, y) ((lo) = den_mad_f_mul((x), (y)))
-#define DENMAD_F_MLA(hi, lo, x, y) ((lo) += den_mad_f_mul((x), (y)))
-#define DENMAD_F_MLN(hi, lo) ((lo) = -(lo))
+#define DENMAD_F_MLA(hi, lo, x, y) \
+    ((lo) = (den_mad_fixed64lo_t)((uint32_t)(lo) + \
+                                   (uint32_t)den_mad_f_mul((x), (y))))
+#define DENMAD_F_MLN(hi, lo) \
+    ((lo) = (den_mad_fixed64lo_t)(0u - (uint32_t)(lo)))
 #define DENMAD_F_MLZ(hi, lo) ((void)(hi), (den_mad_fixed_t)(lo))
 
 /* --- huffman.h's table shapes ------------------------------------------- */
@@ -14739,7 +14755,7 @@ void III_aliasreduce(den_mad_fixed_t xr[576], int lines)
       b = xr[     i];
 
       DENMAD_F_ML0(hi, lo,  a, cs[i]);
-      DENMAD_F_MLA(hi, lo, -b, ca[i]);
+      DENMAD_F_MLA(hi, lo, DENMAD_F_NEG(b), ca[i]);
 
       xr[-1 - i] = DENMAD_F_MLZ(hi, lo);
 
@@ -14768,8 +14784,8 @@ void imdct36(den_mad_fixed_t const X[18], den_mad_fixed_t x[36])
   register den_mad_fixed64hi_t hi;
   register den_mad_fixed64lo_t lo;
 
-  DENMAD_F_ML0(hi, lo, (t14 = X[1] - X[10]), -DENMAD_F(0x0ec835e8));
-  DENMAD_F_MLA(hi, lo, (t15 = X[7] + X[16]),  DENMAD_F(0x061f78aa));
+  DENMAD_F_ML0(hi, lo, (t14 = DENMAD_F_SUB(X[1], X[10])), -DENMAD_F(0x0ec835e8));
+  DENMAD_F_MLA(hi, lo, (t15 = DENMAD_F_ADD(X[7], X[16])),  DENMAD_F(0x061f78aa));
   t4 = DENMAD_F_MLZ(hi, lo);
 
   DENMAD_F_ML0(hi, lo, X[4],  DENMAD_F(0x0ec835e8));
@@ -14780,17 +14796,17 @@ void imdct36(den_mad_fixed_t const X[18], den_mad_fixed_t x[36])
   DENMAD_F_MLA(hi, lo, t15, -DENMAD_F(0x0ec835e8));
   t0 = DENMAD_F_MLZ(hi, lo);
 
-  DENMAD_F_MLA(hi, lo, (t8 =X[0]-X[11]-X[12]),  DENMAD_F(0x0216a2a2));
-  DENMAD_F_MLA(hi, lo, (t9 =X[2]-X[ 9]-X[14]),  DENMAD_F(0x09bd7ca0));
-  DENMAD_F_MLA(hi, lo, (t10=X[3]-X[ 8]-X[15]), -DENMAD_F(0x0cb19346));
-  DENMAD_F_MLA(hi, lo, (t11=X[5]-X[ 6]-X[17]), -DENMAD_F(0x0fdcf549));
-  x[10] = -(x[7] = DENMAD_F_MLZ(hi, lo));
+  DENMAD_F_MLA(hi, lo, (t8 = DENMAD_F_SUB(DENMAD_F_SUB(X[0], X[11]), X[12])),  DENMAD_F(0x0216a2a2));
+  DENMAD_F_MLA(hi, lo, (t9 = DENMAD_F_SUB(DENMAD_F_SUB(X[2], X[ 9]), X[14])),  DENMAD_F(0x09bd7ca0));
+  DENMAD_F_MLA(hi, lo, (t10 = DENMAD_F_SUB(DENMAD_F_SUB(X[3], X[ 8]), X[15])), -DENMAD_F(0x0cb19346));
+  DENMAD_F_MLA(hi, lo, (t11 = DENMAD_F_SUB(DENMAD_F_SUB(X[5], X[ 6]), X[17])), -DENMAD_F(0x0fdcf549));
+  x[10] = DENMAD_F_NEG(x[7] = DENMAD_F_MLZ(hi, lo));
 
   DENMAD_F_ML0(hi, lo, t8,  -DENMAD_F(0x0cb19346));
   DENMAD_F_MLA(hi, lo, t9,   DENMAD_F(0x0fdcf549));
   DENMAD_F_MLA(hi, lo, t10,  DENMAD_F(0x0216a2a2));
   DENMAD_F_MLA(hi, lo, t11, -DENMAD_F(0x09bd7ca0));
-  x[19] = x[34] = DENMAD_F_MLZ(hi, lo) - t0;
+  x[19] = x[34] = DENMAD_F_SUB(DENMAD_F_MLZ(hi, lo), t0);
 
   DENMAD_F_ML0(hi, lo, t8,   DENMAD_F(0x09bd7ca0));
   DENMAD_F_MLA(hi, lo, t9,  -DENMAD_F(0x0216a2a2));
@@ -14804,14 +14820,14 @@ void imdct36(den_mad_fixed_t const X[18], den_mad_fixed_t x[36])
   DENMAD_F_MLA(hi, lo, t11, -DENMAD_F(0x0216a2a2));
   x[25] = DENMAD_F_MLZ(hi, lo);
 
-  t12 = t8 - t10;
-  t13 = t9 + t11;
+  t12 = DENMAD_F_SUB(t8, t10);
+  t13 = DENMAD_F_ADD(t9, t11);
 
   DENMAD_F_ML0(hi, lo, X[1],  -DENMAD_F(0x09bd7ca0));
   DENMAD_F_MLA(hi, lo, X[7],   DENMAD_F(0x0216a2a2));
   DENMAD_F_MLA(hi, lo, X[10], -DENMAD_F(0x0fdcf549));
   DENMAD_F_MLA(hi, lo, X[16],  DENMAD_F(0x0cb19346));
-  t1 = DENMAD_F_MLZ(hi, lo) + t6;
+  t1 = DENMAD_F_ADD(DENMAD_F_MLZ(hi, lo), t6);
 
   DENMAD_F_ML0(hi, lo, X[1],  -DENMAD_F(0x0216a2a2));
   DENMAD_F_MLA(hi, lo, X[7],  -DENMAD_F(0x09bd7ca0));
@@ -14823,7 +14839,7 @@ void imdct36(den_mad_fixed_t const X[18], den_mad_fixed_t x[36])
   DENMAD_F_MLA(hi, lo, X[7],  -DENMAD_F(0x0cb19346));
   DENMAD_F_MLA(hi, lo, X[10], -DENMAD_F(0x09bd7ca0));
   DENMAD_F_MLA(hi, lo, X[16], -DENMAD_F(0x0216a2a2));
-  t5 = DENMAD_F_MLZ(hi, lo) - t6;
+  t5 = DENMAD_F_SUB(DENMAD_F_MLZ(hi, lo), t6);
 
   DENMAD_F_ML0(hi, lo, X[0],   DENMAD_F(0x03768962));
   DENMAD_F_MLA(hi, lo, X[2],   DENMAD_F(0x0e313245));
@@ -14837,7 +14853,7 @@ void imdct36(den_mad_fixed_t const X[18], den_mad_fixed_t x[36])
   DENMAD_F_MLA(hi, lo, X[14],  DENMAD_F(0x00b2aa3e));
   DENMAD_F_MLA(hi, lo, X[15], -DENMAD_F(0x07635284));
   DENMAD_F_MLA(hi, lo, X[17], -DENMAD_F(0x0f9ee890));
-  x[11] = -(x[6] = DENMAD_F_MLZ(hi, lo) + t1);
+  x[11] = DENMAD_F_NEG(x[6] = DENMAD_F_ADD(DENMAD_F_MLZ(hi, lo), t1));
 
   DENMAD_F_ML0(hi, lo, X[0],  -DENMAD_F(0x0f426cb5));
   DENMAD_F_MLA(hi, lo, X[2],  -DENMAD_F(0x00b2aa3e));
@@ -14851,7 +14867,7 @@ void imdct36(den_mad_fixed_t const X[18], den_mad_fixed_t x[36])
   DENMAD_F_MLA(hi, lo, X[14],  DENMAD_F(0x0d7e8807));
   DENMAD_F_MLA(hi, lo, X[15],  DENMAD_F(0x0ffc19fd));
   DENMAD_F_MLA(hi, lo, X[17],  DENMAD_F(0x04cfb0e2));
-  x[23] = x[30] = DENMAD_F_MLZ(hi, lo) + t1;
+  x[23] = x[30] = DENMAD_F_ADD(DENMAD_F_MLZ(hi, lo), t1);
 
   DENMAD_F_ML0(hi, lo, X[0],  -DENMAD_F(0x0bcbe352));
   DENMAD_F_MLA(hi, lo, X[2],   DENMAD_F(0x0d7e8807));
@@ -14865,12 +14881,12 @@ void imdct36(den_mad_fixed_t const X[18], den_mad_fixed_t x[36])
   DENMAD_F_MLA(hi, lo, X[14],  DENMAD_F(0x0e313245));
   DENMAD_F_MLA(hi, lo, X[15],  DENMAD_F(0x0898c779));
   DENMAD_F_MLA(hi, lo, X[17], -DENMAD_F(0x0acf37ad));
-  x[18] = x[35] = DENMAD_F_MLZ(hi, lo) - t1;
+  x[18] = x[35] = DENMAD_F_SUB(DENMAD_F_MLZ(hi, lo), t1);
 
   DENMAD_F_ML0(hi, lo, X[4],   DENMAD_F(0x061f78aa));
   DENMAD_F_MLA(hi, lo, X[13], -DENMAD_F(0x0ec835e8));
-  t3+= (t7 = DENMAD_F_MLZ(hi, lo));
-  t4-= t7;
+  t3 = DENMAD_F_ADD(t3, (t7 = DENMAD_F_MLZ(hi, lo)));
+  t4 = DENMAD_F_SUB(t4, t7);
 
   DENMAD_F_MLA(hi, lo, X[1],  -DENMAD_F(0x0cb19346));
   DENMAD_F_MLA(hi, lo, X[7],   DENMAD_F(0x0fdcf549));
@@ -14890,7 +14906,7 @@ void imdct36(den_mad_fixed_t const X[18], den_mad_fixed_t x[36])
   DENMAD_F_MLA(hi, lo, X[14],  DENMAD_F(0x0898c779));
   DENMAD_F_MLA(hi, lo, X[15],  DENMAD_F(0x00b2aa3e));
   DENMAD_F_MLA(hi, lo, X[17],  DENMAD_F(0x0f426cb5));
-  x[12] = -(x[5] = DENMAD_F_MLZ(hi, lo));
+  x[12] = DENMAD_F_NEG(x[5] = DENMAD_F_MLZ(hi, lo));
 
   DENMAD_F_ML0(hi, lo, X[0],   DENMAD_F(0x0acf37ad));
   DENMAD_F_MLA(hi, lo, X[2],  -DENMAD_F(0x0898c779));
@@ -14904,7 +14920,7 @@ void imdct36(den_mad_fixed_t const X[18], den_mad_fixed_t x[36])
   DENMAD_F_MLA(hi, lo, X[14],  DENMAD_F(0x07635284));
   DENMAD_F_MLA(hi, lo, X[15],  DENMAD_F(0x0d7e8807));
   DENMAD_F_MLA(hi, lo, X[17], -DENMAD_F(0x0bcbe352));
-  x[17] = -(x[0] = DENMAD_F_MLZ(hi, lo) + t2);
+  x[17] = DENMAD_F_NEG(x[0] = DENMAD_F_ADD(DENMAD_F_MLZ(hi, lo), t2));
 
   DENMAD_F_ML0(hi, lo, X[0],  -DENMAD_F(0x0f9ee890));
   DENMAD_F_MLA(hi, lo, X[2],  -DENMAD_F(0x07635284));
@@ -14918,7 +14934,7 @@ void imdct36(den_mad_fixed_t const X[18], den_mad_fixed_t x[36])
   DENMAD_F_MLA(hi, lo, X[14], -DENMAD_F(0x0ffc19fd));
   DENMAD_F_MLA(hi, lo, X[15], -DENMAD_F(0x0e313245));
   DENMAD_F_MLA(hi, lo, X[17], -DENMAD_F(0x03768962));
-  x[24] = x[29] = DENMAD_F_MLZ(hi, lo) + t2;
+  x[24] = x[29] = DENMAD_F_ADD(DENMAD_F_MLZ(hi, lo), t2);
 
   DENMAD_F_ML0(hi, lo, X[0],   DENMAD_F(0x00b2aa3e));
   DENMAD_F_MLA(hi, lo, X[2],   DENMAD_F(0x03768962));
@@ -14932,7 +14948,7 @@ void imdct36(den_mad_fixed_t const X[18], den_mad_fixed_t x[36])
   DENMAD_F_MLA(hi, lo, X[14],  DENMAD_F(0x0f426cb5));
   DENMAD_F_MLA(hi, lo, X[15], -DENMAD_F(0x0f9ee890));
   DENMAD_F_MLA(hi, lo, X[17], -DENMAD_F(0x0ffc19fd));
-  x[9] = -(x[8] = DENMAD_F_MLZ(hi, lo) + t3);
+  x[9] = DENMAD_F_NEG(x[8] = DENMAD_F_ADD(DENMAD_F_MLZ(hi, lo), t3));
 
   DENMAD_F_ML0(hi, lo, X[0],  -DENMAD_F(0x0e313245));
   DENMAD_F_MLA(hi, lo, X[2],   DENMAD_F(0x0bcbe352));
@@ -14946,7 +14962,7 @@ void imdct36(den_mad_fixed_t const X[18], den_mad_fixed_t x[36])
   DENMAD_F_MLA(hi, lo, X[14], -DENMAD_F(0x03768962));
   DENMAD_F_MLA(hi, lo, X[15],  DENMAD_F(0x0acf37ad));
   DENMAD_F_MLA(hi, lo, X[17],  DENMAD_F(0x07635284));
-  x[21] = x[32] = DENMAD_F_MLZ(hi, lo) + t3;
+  x[21] = x[32] = DENMAD_F_ADD(DENMAD_F_MLZ(hi, lo), t3);
 
   DENMAD_F_ML0(hi, lo, X[0],  -DENMAD_F(0x0d7e8807));
   DENMAD_F_MLA(hi, lo, X[2],   DENMAD_F(0x0f426cb5));
@@ -14960,17 +14976,17 @@ void imdct36(den_mad_fixed_t const X[18], den_mad_fixed_t x[36])
   DENMAD_F_MLA(hi, lo, X[14],  DENMAD_F(0x0bcbe352));
   DENMAD_F_MLA(hi, lo, X[15], -DENMAD_F(0x04cfb0e2));
   DENMAD_F_MLA(hi, lo, X[17], -DENMAD_F(0x0898c779));
-  x[20] = x[33] = DENMAD_F_MLZ(hi, lo) - t3;
+  x[20] = x[33] = DENMAD_F_SUB(DENMAD_F_MLZ(hi, lo), t3);
 
   DENMAD_F_ML0(hi, lo, t12, -DENMAD_F(0x0ec835e8));
   DENMAD_F_MLA(hi, lo, t13,  DENMAD_F(0x061f78aa));
-  x[22] = x[31] = DENMAD_F_MLZ(hi, lo) + t0;
+  x[22] = x[31] = DENMAD_F_ADD(DENMAD_F_MLZ(hi, lo), t0);
 
   DENMAD_F_ML0(hi, lo, t12, DENMAD_F(0x061f78aa));
   DENMAD_F_MLA(hi, lo, t13, DENMAD_F(0x0ec835e8));
-  x[13] = -(x[4] = DENMAD_F_MLZ(hi, lo) + t4);
-  x[16] = -(x[1] = x[1]              + t4);
-  x[25] =  x[28] = x[25]             + t4;
+  x[13] = DENMAD_F_NEG(x[4] = DENMAD_F_ADD(DENMAD_F_MLZ(hi, lo), t4));
+  x[16] = DENMAD_F_NEG(x[1] = DENMAD_F_ADD(x[1], t4));
+  x[25] = x[28] = DENMAD_F_ADD(x[25], t4);
 
   DENMAD_F_ML0(hi, lo, X[0],   DENMAD_F(0x0898c779));
   DENMAD_F_MLA(hi, lo, X[2],   DENMAD_F(0x04cfb0e2));
@@ -14984,7 +15000,7 @@ void imdct36(den_mad_fixed_t const X[18], den_mad_fixed_t x[36])
   DENMAD_F_MLA(hi, lo, X[14], -DENMAD_F(0x0acf37ad));
   DENMAD_F_MLA(hi, lo, X[15],  DENMAD_F(0x0f426cb5));
   DENMAD_F_MLA(hi, lo, X[17], -DENMAD_F(0x0d7e8807));
-  x[15] = -(x[2] = DENMAD_F_MLZ(hi, lo) + t5);
+  x[15] = DENMAD_F_NEG(x[2] = DENMAD_F_ADD(DENMAD_F_MLZ(hi, lo), t5));
 
   DENMAD_F_ML0(hi, lo, X[0],   DENMAD_F(0x07635284));
   DENMAD_F_MLA(hi, lo, X[2],   DENMAD_F(0x0acf37ad));
@@ -14998,7 +15014,7 @@ void imdct36(den_mad_fixed_t const X[18], den_mad_fixed_t x[36])
   DENMAD_F_MLA(hi, lo, X[14],  DENMAD_F(0x0f9ee890));
   DENMAD_F_MLA(hi, lo, X[15], -DENMAD_F(0x0bcbe352));
   DENMAD_F_MLA(hi, lo, X[17],  DENMAD_F(0x0e313245));
-  x[14] = -(x[3] = DENMAD_F_MLZ(hi, lo) + t5);
+  x[14] = DENMAD_F_NEG(x[3] = DENMAD_F_ADD(DENMAD_F_MLZ(hi, lo), t5));
 
   DENMAD_F_ML0(hi, lo, X[0],  -DENMAD_F(0x0ffc19fd));
   DENMAD_F_MLA(hi, lo, X[2],  -DENMAD_F(0x0f9ee890));
@@ -15012,7 +15028,7 @@ void imdct36(den_mad_fixed_t const X[18], den_mad_fixed_t x[36])
   DENMAD_F_MLA(hi, lo, X[14], -DENMAD_F(0x04cfb0e2));
   DENMAD_F_MLA(hi, lo, X[15], -DENMAD_F(0x03768962));
   DENMAD_F_MLA(hi, lo, X[17], -DENMAD_F(0x00b2aa3e));
-  x[26] = x[27] = DENMAD_F_MLZ(hi, lo) + t5;
+  x[26] = x[27] = DENMAD_F_ADD(DENMAD_F_MLZ(hi, lo), t5);
 }
 
 /*
@@ -15108,7 +15124,7 @@ void III_imdct_s(den_mad_fixed_t const X[18], den_mad_fixed_t z[36])
       DENMAD_F_MLA(hi, lo, X[5], (*s)[5]);
 
       yptr[i + 0] = DENMAD_F_MLZ(hi, lo);
-      yptr[5 - i] = -yptr[i + 0];
+      yptr[5 - i] = DENMAD_F_NEG(yptr[i + 0]);
 
       ++s;
 
@@ -15173,7 +15189,7 @@ void III_overlap(den_mad_fixed_t const output[36], den_mad_fixed_t overlap[18],
 {
   unsigned int i;
   for (i = 0; i < 18; ++i) {
-    sample[i][sb] = output[i +  0] + overlap[i];
+    sample[i][sb] = DENMAD_F_ADD(output[i +  0], overlap[i]);
     overlap[i]    = output[i + 18];
   }
 }
@@ -15203,7 +15219,7 @@ void III_freqinver(den_mad_fixed_t sample[18][32], unsigned int sb)
 {
   unsigned int i;
    for (i = 1; i < 18; i += 2)
-     sample[i][sb] = -sample[i][sb];
+     sample[i][sb] = DENMAD_F_NEG(sample[i][sb]);
 }
 
 /*
@@ -15700,6 +15716,10 @@ void dct32(den_mad_fixed_t const in[32], unsigned int slot,
   den_mad_fixed_t t160, t161, t162, t163, t164, t165, t166, t167;
   den_mad_fixed_t t168, t169, t170, t171, t172, t173, t174, t175;
   den_mad_fixed_t t176;
+  /* Wrapping-arithmetic temporaries for the deep multiply-accumulate
+   * chains below: each (x * 2) - y step needs the multiply result kept in
+   * a named local so the wrap helpers do not duplicate the MUL call. */
+  den_mad_fixed_t tw0, tw1, tw2, tw3;
 
   /* costab[i] = cos(PI / (2 * 32) * i) */
 #define costab1   DENMAD_F(0x7fd8878e) /* 0.998795456 */
@@ -15734,292 +15754,311 @@ void dct32(den_mad_fixed_t const in[32], unsigned int slot,
 #define costab30  DENMAD_F(0x0c8bd35e) /* 0.098017140 */
 #define costab31  DENMAD_F(0x0647d97c) /* 0.049067674 */
 
-  t0   = in[0]  + in[31];  t16  = MUL(in[0]  - in[31], costab1);
-  t1   = in[15] + in[16];  t17  = MUL(in[15] - in[16], costab31);
+  t0   = DENMAD_F_ADD(in[0], in[31]);  t16  = MUL(DENMAD_F_SUB(in[0], in[31]), costab1);
+  t1   = DENMAD_F_ADD(in[15], in[16]);  t17  = MUL(DENMAD_F_SUB(in[15], in[16]), costab31);
 
-  t41  = t16 + t17;
-  t59  = MUL(t16 - t17, costab2);
-  t33  = t0  + t1;
-  t50  = MUL(t0  - t1,  costab2);
+  t41  = DENMAD_F_ADD(t16, t17);
+  t59  = MUL(DENMAD_F_SUB(t16, t17), costab2);
+  t33  = DENMAD_F_ADD(t0, t1);
+  t50  = MUL(DENMAD_F_SUB(t0, t1),  costab2);
 
-  t2   = in[7]  + in[24];  t18  = MUL(in[7]  - in[24], costab15);
-  t3   = in[8]  + in[23];  t19  = MUL(in[8]  - in[23], costab17);
+  t2   = DENMAD_F_ADD(in[7], in[24]);  t18  = MUL(DENMAD_F_SUB(in[7], in[24]), costab15);
+  t3   = DENMAD_F_ADD(in[8], in[23]);  t19  = MUL(DENMAD_F_SUB(in[8], in[23]), costab17);
 
-  t42  = t18 + t19;
-  t60  = MUL(t18 - t19, costab30);
-  t34  = t2  + t3;
-  t51  = MUL(t2  - t3,  costab30);
+  t42  = DENMAD_F_ADD(t18, t19);
+  t60  = MUL(DENMAD_F_SUB(t18, t19), costab30);
+  t34  = DENMAD_F_ADD(t2, t3);
+  t51  = MUL(DENMAD_F_SUB(t2, t3),  costab30);
 
-  t4   = in[3]  + in[28];  t20  = MUL(in[3]  - in[28], costab7);
-  t5   = in[12] + in[19];  t21  = MUL(in[12] - in[19], costab25);
+  t4   = DENMAD_F_ADD(in[3], in[28]);  t20  = MUL(DENMAD_F_SUB(in[3], in[28]), costab7);
+  t5   = DENMAD_F_ADD(in[12], in[19]);  t21  = MUL(DENMAD_F_SUB(in[12], in[19]), costab25);
 
-  t43  = t20 + t21;
-  t61  = MUL(t20 - t21, costab14);
-  t35  = t4  + t5;
-  t52  = MUL(t4  - t5,  costab14);
+  t43  = DENMAD_F_ADD(t20, t21);
+  t61  = MUL(DENMAD_F_SUB(t20, t21), costab14);
+  t35  = DENMAD_F_ADD(t4, t5);
+  t52  = MUL(DENMAD_F_SUB(t4, t5),  costab14);
 
-  t6   = in[4]  + in[27];  t22  = MUL(in[4]  - in[27], costab9);
-  t7   = in[11] + in[20];  t23  = MUL(in[11] - in[20], costab23);
+  t6   = DENMAD_F_ADD(in[4], in[27]);  t22  = MUL(DENMAD_F_SUB(in[4], in[27]), costab9);
+  t7   = DENMAD_F_ADD(in[11], in[20]);  t23  = MUL(DENMAD_F_SUB(in[11], in[20]), costab23);
 
-  t44  = t22 + t23;
-  t62  = MUL(t22 - t23, costab18);
-  t36  = t6  + t7;
-  t53  = MUL(t6  - t7,  costab18);
+  t44  = DENMAD_F_ADD(t22, t23);
+  t62  = MUL(DENMAD_F_SUB(t22, t23), costab18);
+  t36  = DENMAD_F_ADD(t6, t7);
+  t53  = MUL(DENMAD_F_SUB(t6, t7),  costab18);
 
-  t8   = in[1]  + in[30];  t24  = MUL(in[1]  - in[30], costab3);
-  t9   = in[14] + in[17];  t25  = MUL(in[14] - in[17], costab29);
+  t8   = DENMAD_F_ADD(in[1], in[30]);  t24  = MUL(DENMAD_F_SUB(in[1], in[30]), costab3);
+  t9   = DENMAD_F_ADD(in[14], in[17]);  t25  = MUL(DENMAD_F_SUB(in[14], in[17]), costab29);
 
-  t45  = t24 + t25;
-  t63  = MUL(t24 - t25, costab6);
-  t37  = t8  + t9;
-  t54  = MUL(t8  - t9,  costab6);
+  t45  = DENMAD_F_ADD(t24, t25);
+  t63  = MUL(DENMAD_F_SUB(t24, t25), costab6);
+  t37  = DENMAD_F_ADD(t8, t9);
+  t54  = MUL(DENMAD_F_SUB(t8, t9),  costab6);
 
-  t10  = in[6]  + in[25];  t26  = MUL(in[6]  - in[25], costab13);
-  t11  = in[9]  + in[22];  t27  = MUL(in[9]  - in[22], costab19);
+  t10  = DENMAD_F_ADD(in[6], in[25]);  t26  = MUL(DENMAD_F_SUB(in[6], in[25]), costab13);
+  t11  = DENMAD_F_ADD(in[9], in[22]);  t27  = MUL(DENMAD_F_SUB(in[9], in[22]), costab19);
 
-  t46  = t26 + t27;
-  t64  = MUL(t26 - t27, costab26);
-  t38  = t10 + t11;
-  t55  = MUL(t10 - t11, costab26);
+  t46  = DENMAD_F_ADD(t26, t27);
+  t64  = MUL(DENMAD_F_SUB(t26, t27), costab26);
+  t38  = DENMAD_F_ADD(t10, t11);
+  t55  = MUL(DENMAD_F_SUB(t10, t11), costab26);
 
-  t12  = in[2]  + in[29];  t28  = MUL(in[2]  - in[29], costab5);
-  t13  = in[13] + in[18];  t29  = MUL(in[13] - in[18], costab27);
+  t12  = DENMAD_F_ADD(in[2], in[29]);  t28  = MUL(DENMAD_F_SUB(in[2], in[29]), costab5);
+  t13  = DENMAD_F_ADD(in[13], in[18]);  t29  = MUL(DENMAD_F_SUB(in[13], in[18]), costab27);
 
-  t47  = t28 + t29;
-  t65  = MUL(t28 - t29, costab10);
-  t39  = t12 + t13;
-  t56  = MUL(t12 - t13, costab10);
+  t47  = DENMAD_F_ADD(t28, t29);
+  t65  = MUL(DENMAD_F_SUB(t28, t29), costab10);
+  t39  = DENMAD_F_ADD(t12, t13);
+  t56  = MUL(DENMAD_F_SUB(t12, t13), costab10);
 
-  t14  = in[5]  + in[26];  t30  = MUL(in[5]  - in[26], costab11);
-  t15  = in[10] + in[21];  t31  = MUL(in[10] - in[21], costab21);
+  t14  = DENMAD_F_ADD(in[5], in[26]);  t30  = MUL(DENMAD_F_SUB(in[5], in[26]), costab11);
+  t15  = DENMAD_F_ADD(in[10], in[21]);  t31  = MUL(DENMAD_F_SUB(in[10], in[21]), costab21);
 
-  t48  = t30 + t31;
-  t66  = MUL(t30 - t31, costab22);
-  t40  = t14 + t15;
-  t57  = MUL(t14 - t15, costab22);
+  t48  = DENMAD_F_ADD(t30, t31);
+  t66  = MUL(DENMAD_F_SUB(t30, t31), costab22);
+  t40  = DENMAD_F_ADD(t14, t15);
+  t57  = MUL(DENMAD_F_SUB(t14, t15), costab22);
 
-  t69  = t33 + t34;  t89  = MUL(t33 - t34, costab4);
-  t70  = t35 + t36;  t90  = MUL(t35 - t36, costab28);
-  t71  = t37 + t38;  t91  = MUL(t37 - t38, costab12);
-  t72  = t39 + t40;  t92  = MUL(t39 - t40, costab20);
-  t73  = t41 + t42;  t94  = MUL(t41 - t42, costab4);
-  t74  = t43 + t44;  t95  = MUL(t43 - t44, costab28);
-  t75  = t45 + t46;  t96  = MUL(t45 - t46, costab12);
-  t76  = t47 + t48;  t97  = MUL(t47 - t48, costab20);
+  t69  = DENMAD_F_ADD(t33, t34);  t89  = MUL(DENMAD_F_SUB(t33, t34), costab4);
+  t70  = DENMAD_F_ADD(t35, t36);  t90  = MUL(DENMAD_F_SUB(t35, t36), costab28);
+  t71  = DENMAD_F_ADD(t37, t38);  t91  = MUL(DENMAD_F_SUB(t37, t38), costab12);
+  t72  = DENMAD_F_ADD(t39, t40);  t92  = MUL(DENMAD_F_SUB(t39, t40), costab20);
+  t73  = DENMAD_F_ADD(t41, t42);  t94  = MUL(DENMAD_F_SUB(t41, t42), costab4);
+  t74  = DENMAD_F_ADD(t43, t44);  t95  = MUL(DENMAD_F_SUB(t43, t44), costab28);
+  t75  = DENMAD_F_ADD(t45, t46);  t96  = MUL(DENMAD_F_SUB(t45, t46), costab12);
+  t76  = DENMAD_F_ADD(t47, t48);  t97  = MUL(DENMAD_F_SUB(t47, t48), costab20);
 
-  t78  = t50 + t51;  t100 = MUL(t50 - t51, costab4);
-  t79  = t52 + t53;  t101 = MUL(t52 - t53, costab28);
-  t80  = t54 + t55;  t102 = MUL(t54 - t55, costab12);
-  t81  = t56 + t57;  t103 = MUL(t56 - t57, costab20);
+  t78  = DENMAD_F_ADD(t50, t51);  t100 = MUL(DENMAD_F_SUB(t50, t51), costab4);
+  t79  = DENMAD_F_ADD(t52, t53);  t101 = MUL(DENMAD_F_SUB(t52, t53), costab28);
+  t80  = DENMAD_F_ADD(t54, t55);  t102 = MUL(DENMAD_F_SUB(t54, t55), costab12);
+  t81  = DENMAD_F_ADD(t56, t57);  t103 = MUL(DENMAD_F_SUB(t56, t57), costab20);
 
-  t83  = t59 + t60;  t106 = MUL(t59 - t60, costab4);
-  t84  = t61 + t62;  t107 = MUL(t61 - t62, costab28);
-  t85  = t63 + t64;  t108 = MUL(t63 - t64, costab12);
-  t86  = t65 + t66;  t109 = MUL(t65 - t66, costab20);
+  t83  = DENMAD_F_ADD(t59, t60);  t106 = MUL(DENMAD_F_SUB(t59, t60), costab4);
+  t84  = DENMAD_F_ADD(t61, t62);  t107 = MUL(DENMAD_F_SUB(t61, t62), costab28);
+  t85  = DENMAD_F_ADD(t63, t64);  t108 = MUL(DENMAD_F_SUB(t63, t64), costab12);
+  t86  = DENMAD_F_ADD(t65, t66);  t109 = MUL(DENMAD_F_SUB(t65, t66), costab20);
 
-  t113 = t69  + t70;
-  t114 = t71  + t72;
+  t113 = DENMAD_F_ADD(t69, t70);
+  t114 = DENMAD_F_ADD(t71, t72);
 
-  /*  0 */ hi[15][slot] = SHIFT(t113 + t114);
-  /* 16 */ lo[ 0][slot] = SHIFT(MUL(t113 - t114, costab16));
+  /*  0 */ hi[15][slot] = SHIFT(DENMAD_F_ADD(t113, t114));
+  /* 16 */ lo[ 0][slot] = SHIFT(MUL(DENMAD_F_SUB(t113, t114), costab16));
 
-  t115 = t73  + t74;
-  t116 = t75  + t76;
+  t115 = DENMAD_F_ADD(t73, t74);
+  t116 = DENMAD_F_ADD(t75, t76);
 
-  t32  = t115 + t116;
+  t32  = DENMAD_F_ADD(t115, t116);
 
   /*  1 */ hi[14][slot] = SHIFT(t32);
 
-  t118 = t78  + t79;
-  t119 = t80  + t81;
+  t118 = DENMAD_F_ADD(t78, t79);
+  t119 = DENMAD_F_ADD(t80, t81);
 
-  t58  = t118 + t119;
+  t58  = DENMAD_F_ADD(t118, t119);
 
   /*  2 */ hi[13][slot] = SHIFT(t58);
 
-  t121 = t83  + t84;
-  t122 = t85  + t86;
+  t121 = DENMAD_F_ADD(t83, t84);
+  t122 = DENMAD_F_ADD(t85, t86);
 
-  t67  = t121 + t122;
+  t67  = DENMAD_F_ADD(t121, t122);
 
-  t49  = (t67 * 2) - t32;
+  t49  = DENMAD_F_SUB(DENMAD_F_ADD(t67, t67), t32);
 
   /*  3 */ hi[12][slot] = SHIFT(t49);
 
-  t125 = t89  + t90;
-  t126 = t91  + t92;
+  t125 = DENMAD_F_ADD(t89, t90);
+  t126 = DENMAD_F_ADD(t91, t92);
 
-  t93  = t125 + t126;
+  t93  = DENMAD_F_ADD(t125, t126);
 
   /*  4 */ hi[11][slot] = SHIFT(t93);
 
-  t128 = t94  + t95;
-  t129 = t96  + t97;
+  t128 = DENMAD_F_ADD(t94, t95);
+  t129 = DENMAD_F_ADD(t96, t97);
 
-  t98  = t128 + t129;
+  t98  = DENMAD_F_ADD(t128, t129);
 
-  t68  = (t98 * 2) - t49;
+  t68  = DENMAD_F_SUB(DENMAD_F_ADD(t98, t98), t49);
 
   /*  5 */ hi[10][slot] = SHIFT(t68);
 
-  t132 = t100 + t101;
-  t133 = t102 + t103;
+  t132 = DENMAD_F_ADD(t100, t101);
+  t133 = DENMAD_F_ADD(t102, t103);
 
-  t104 = t132 + t133;
+  t104 = DENMAD_F_ADD(t132, t133);
 
-  t82  = (t104 * 2) - t58;
+  t82  = DENMAD_F_SUB(DENMAD_F_ADD(t104, t104), t58);
 
   /*  6 */ hi[ 9][slot] = SHIFT(t82);
 
-  t136 = t106 + t107;
-  t137 = t108 + t109;
+  t136 = DENMAD_F_ADD(t106, t107);
+  t137 = DENMAD_F_ADD(t108, t109);
 
-  t110 = t136 + t137;
+  t110 = DENMAD_F_ADD(t136, t137);
 
-  t87  = (t110 * 2) - t67;
+  t87  = DENMAD_F_SUB(DENMAD_F_ADD(t110, t110), t67);
 
-  t77  = (t87 * 2) - t68;
+  t77  = DENMAD_F_SUB(DENMAD_F_ADD(t87, t87), t68);
 
   /*  7 */ hi[ 8][slot] = SHIFT(t77);
 
-  t141 = MUL(t69 - t70, costab8);
-  t142 = MUL(t71 - t72, costab24);
-  t143 = t141 + t142;
+  t141 = MUL(DENMAD_F_SUB(t69, t70), costab8);
+  t142 = MUL(DENMAD_F_SUB(t71, t72), costab24);
+  t143 = DENMAD_F_ADD(t141, t142);
 
   /*  8 */ hi[ 7][slot] = SHIFT(t143);
-  /* 24 */ lo[ 8][slot] =
-             SHIFT((MUL(t141 - t142, costab16) * 2) - t143);
+  /* 24 */ tw0 = MUL(DENMAD_F_SUB(t141, t142), costab16);
+             lo[ 8][slot] = SHIFT(DENMAD_F_SUB(DENMAD_F_ADD(tw0, tw0), t143));
 
-  t144 = MUL(t73 - t74, costab8);
-  t145 = MUL(t75 - t76, costab24);
-  t146 = t144 + t145;
+  t144 = MUL(DENMAD_F_SUB(t73, t74), costab8);
+  t145 = MUL(DENMAD_F_SUB(t75, t76), costab24);
+  t146 = DENMAD_F_ADD(t144, t145);
 
-  t88  = (t146 * 2) - t77;
+  t88  = DENMAD_F_SUB(DENMAD_F_ADD(t146, t146), t77);
 
   /*  9 */ hi[ 6][slot] = SHIFT(t88);
 
-  t148 = MUL(t78 - t79, costab8);
-  t149 = MUL(t80 - t81, costab24);
-  t150 = t148 + t149;
+  t148 = MUL(DENMAD_F_SUB(t78, t79), costab8);
+  t149 = MUL(DENMAD_F_SUB(t80, t81), costab24);
+  t150 = DENMAD_F_ADD(t148, t149);
 
-  t105 = (t150 * 2) - t82;
+  t105 = DENMAD_F_SUB(DENMAD_F_ADD(t150, t150), t82);
 
   /* 10 */ hi[ 5][slot] = SHIFT(t105);
 
-  t152 = MUL(t83 - t84, costab8);
-  t153 = MUL(t85 - t86, costab24);
-  t154 = t152 + t153;
+  t152 = MUL(DENMAD_F_SUB(t83, t84), costab8);
+  t153 = MUL(DENMAD_F_SUB(t85, t86), costab24);
+  t154 = DENMAD_F_ADD(t152, t153);
 
-  t111 = (t154 * 2) - t87;
+  t111 = DENMAD_F_SUB(DENMAD_F_ADD(t154, t154), t87);
 
-  t99  = (t111 * 2) - t88;
+  t99  = DENMAD_F_SUB(DENMAD_F_ADD(t111, t111), t88);
 
   /* 11 */ hi[ 4][slot] = SHIFT(t99);
 
-  t157 = MUL(t89 - t90, costab8);
-  t158 = MUL(t91 - t92, costab24);
-  t159 = t157 + t158;
+  t157 = MUL(DENMAD_F_SUB(t89, t90), costab8);
+  t158 = MUL(DENMAD_F_SUB(t91, t92), costab24);
+  t159 = DENMAD_F_ADD(t157, t158);
 
-  t127 = (t159 * 2) - t93;
+  t127 = DENMAD_F_SUB(DENMAD_F_ADD(t159, t159), t93);
 
   /* 12 */ hi[ 3][slot] = SHIFT(t127);
 
-  t160 = (MUL(t125 - t126, costab16) * 2) - t127;
+  tw0 = MUL(DENMAD_F_SUB(t125, t126), costab16);
+  t160 = DENMAD_F_SUB(DENMAD_F_ADD(tw0, tw0), t127);
 
   /* 20 */ lo[ 4][slot] = SHIFT(t160);
-  /* 28 */ lo[12][slot] =
-             SHIFT((((MUL(t157 - t158, costab16) * 2) - t159) * 2) - t160);
+  /* 28 */ tw0 = MUL(DENMAD_F_SUB(t157, t158), costab16);
+  tw1 = DENMAD_F_SUB(DENMAD_F_ADD(tw0, tw0), t159);
+             lo[12][slot] = SHIFT(DENMAD_F_SUB(DENMAD_F_ADD(tw1, tw1), t160));
 
-  t161 = MUL(t94 - t95, costab8);
-  t162 = MUL(t96 - t97, costab24);
-  t163 = t161 + t162;
+  t161 = MUL(DENMAD_F_SUB(t94, t95), costab8);
+  t162 = MUL(DENMAD_F_SUB(t96, t97), costab24);
+  t163 = DENMAD_F_ADD(t161, t162);
 
-  t130 = (t163 * 2) - t98;
+  t130 = DENMAD_F_SUB(DENMAD_F_ADD(t163, t163), t98);
 
-  t112 = (t130 * 2) - t99;
+  t112 = DENMAD_F_SUB(DENMAD_F_ADD(t130, t130), t99);
 
   /* 13 */ hi[ 2][slot] = SHIFT(t112);
 
-  t164 = (MUL(t128 - t129, costab16) * 2) - t130;
+  tw0 = MUL(DENMAD_F_SUB(t128, t129), costab16);
+  t164 = DENMAD_F_SUB(DENMAD_F_ADD(tw0, tw0), t130);
 
-  t166 = MUL(t100 - t101, costab8);
-  t167 = MUL(t102 - t103, costab24);
-  t168 = t166 + t167;
+  t166 = MUL(DENMAD_F_SUB(t100, t101), costab8);
+  t167 = MUL(DENMAD_F_SUB(t102, t103), costab24);
+  t168 = DENMAD_F_ADD(t166, t167);
 
-  t134 = (t168 * 2) - t104;
+  t134 = DENMAD_F_SUB(DENMAD_F_ADD(t168, t168), t104);
 
-  t120 = (t134 * 2) - t105;
+  t120 = DENMAD_F_SUB(DENMAD_F_ADD(t134, t134), t105);
 
   /* 14 */ hi[ 1][slot] = SHIFT(t120);
 
-  t135 = (MUL(t118 - t119, costab16) * 2) - t120;
+  tw0 = MUL(DENMAD_F_SUB(t118, t119), costab16);
+  t135 = DENMAD_F_SUB(DENMAD_F_ADD(tw0, tw0), t120);
 
   /* 18 */ lo[ 2][slot] = SHIFT(t135);
 
-  t169 = (MUL(t132 - t133, costab16) * 2) - t134;
+  tw0 = MUL(DENMAD_F_SUB(t132, t133), costab16);
+  t169 = DENMAD_F_SUB(DENMAD_F_ADD(tw0, tw0), t134);
 
-  t151 = (t169 * 2) - t135;
+  t151 = DENMAD_F_SUB(DENMAD_F_ADD(t169, t169), t135);
 
   /* 22 */ lo[ 6][slot] = SHIFT(t151);
 
-  t170 = (((MUL(t148 - t149, costab16) * 2) - t150) * 2) - t151;
+  tw0 = MUL(DENMAD_F_SUB(t148, t149), costab16);
+  tw1 = DENMAD_F_SUB(DENMAD_F_ADD(tw0, tw0), t150);
+  t170 = DENMAD_F_SUB(DENMAD_F_ADD(tw1, tw1), t151);
 
   /* 26 */ lo[10][slot] = SHIFT(t170);
-  /* 30 */ lo[14][slot] =
-             SHIFT((((((MUL(t166 - t167, costab16) * 2) -
-                       t168) * 2) - t169) * 2) - t170);
+  /* 30 */ tw0 = MUL(DENMAD_F_SUB(t166, t167), costab16);
+  tw1 = DENMAD_F_SUB(DENMAD_F_ADD(tw0, tw0), t168);
+  tw2 = DENMAD_F_SUB(DENMAD_F_ADD(tw1, tw1), t169);
+             lo[14][slot] = SHIFT(DENMAD_F_SUB(DENMAD_F_ADD(tw2, tw2), t170));
 
-  t171 = MUL(t106 - t107, costab8);
-  t172 = MUL(t108 - t109, costab24);
-  t173 = t171 + t172;
+  t171 = MUL(DENMAD_F_SUB(t106, t107), costab8);
+  t172 = MUL(DENMAD_F_SUB(t108, t109), costab24);
+  t173 = DENMAD_F_ADD(t171, t172);
 
-  t138 = (t173 * 2) - t110;
+  t138 = DENMAD_F_SUB(DENMAD_F_ADD(t173, t173), t110);
 
-  t123 = (t138 * 2) - t111;
+  t123 = DENMAD_F_SUB(DENMAD_F_ADD(t138, t138), t111);
 
-  t139 = (MUL(t121 - t122, costab16) * 2) - t123;
+  tw0 = MUL(DENMAD_F_SUB(t121, t122), costab16);
+  t139 = DENMAD_F_SUB(DENMAD_F_ADD(tw0, tw0), t123);
 
-  t117 = (t123 * 2) - t112;
+  t117 = DENMAD_F_SUB(DENMAD_F_ADD(t123, t123), t112);
 
   /* 15 */ hi[ 0][slot] = SHIFT(t117);
 
-  t124 = (MUL(t115 - t116, costab16) * 2) - t117;
+  tw0 = MUL(DENMAD_F_SUB(t115, t116), costab16);
+  t124 = DENMAD_F_SUB(DENMAD_F_ADD(tw0, tw0), t117);
 
   /* 17 */ lo[ 1][slot] = SHIFT(t124);
 
-  t131 = (t139 * 2) - t124;
+  t131 = DENMAD_F_SUB(DENMAD_F_ADD(t139, t139), t124);
 
   /* 19 */ lo[ 3][slot] = SHIFT(t131);
 
-  t140 = (t164 * 2) - t131;
+  t140 = DENMAD_F_SUB(DENMAD_F_ADD(t164, t164), t131);
 
   /* 21 */ lo[ 5][slot] = SHIFT(t140);
 
-  t174 = (MUL(t136 - t137, costab16) * 2) - t138;
+  tw0 = MUL(DENMAD_F_SUB(t136, t137), costab16);
+  t174 = DENMAD_F_SUB(DENMAD_F_ADD(tw0, tw0), t138);
 
-  t155 = (t174 * 2) - t139;
+  t155 = DENMAD_F_SUB(DENMAD_F_ADD(t174, t174), t139);
 
-  t147 = (t155 * 2) - t140;
+  t147 = DENMAD_F_SUB(DENMAD_F_ADD(t155, t155), t140);
 
   /* 23 */ lo[ 7][slot] = SHIFT(t147);
 
-  t156 = (((MUL(t144 - t145, costab16) * 2) - t146) * 2) - t147;
+  tw0 = MUL(DENMAD_F_SUB(t144, t145), costab16);
+  tw1 = DENMAD_F_SUB(DENMAD_F_ADD(tw0, tw0), t146);
+  t156 = DENMAD_F_SUB(DENMAD_F_ADD(tw1, tw1), t147);
 
   /* 25 */ lo[ 9][slot] = SHIFT(t156);
 
-  t175 = (((MUL(t152 - t153, costab16) * 2) - t154) * 2) - t155;
+  tw0 = MUL(DENMAD_F_SUB(t152, t153), costab16);
+  tw1 = DENMAD_F_SUB(DENMAD_F_ADD(tw0, tw0), t154);
+  t175 = DENMAD_F_SUB(DENMAD_F_ADD(tw1, tw1), t155);
 
-  t165 = (t175 * 2) - t156;
+  t165 = DENMAD_F_SUB(DENMAD_F_ADD(t175, t175), t156);
 
   /* 27 */ lo[11][slot] = SHIFT(t165);
 
-  t176 = (((((MUL(t161 - t162, costab16) * 2) -
-             t163) * 2) - t164) * 2) - t165;
+  tw0 = MUL(DENMAD_F_SUB(t161, t162), costab16);
+  tw1 = DENMAD_F_SUB(DENMAD_F_ADD(tw0, tw0), t163);
+  tw2 = DENMAD_F_SUB(DENMAD_F_ADD(tw1, tw1), t164);
+  t176 = DENMAD_F_SUB(DENMAD_F_ADD(tw2, tw2), t165);
 
   /* 29 */ lo[13][slot] = SHIFT(t176);
-  /* 31 */ lo[15][slot] =
-             SHIFT((((((((MUL(t171 - t172, costab16) * 2) -
-                         t173) * 2) - t174) * 2) - t175) * 2) - t176);
+  /* 31 */ tw0 = MUL(DENMAD_F_SUB(t171, t172), costab16);
+  tw1 = DENMAD_F_SUB(DENMAD_F_ADD(tw0, tw0), t173);
+  tw2 = DENMAD_F_SUB(DENMAD_F_ADD(tw1, tw1), t174);
+  tw3 = DENMAD_F_SUB(DENMAD_F_ADD(tw2, tw2), t175);
+             lo[15][slot] = SHIFT(DENMAD_F_SUB(DENMAD_F_ADD(tw3, tw3), t176));
 
   /*
    * Totals:
@@ -16801,7 +16840,7 @@ void synth_full(struct den_mad_synth *synth, struct den_mad_frame const *frame,
 
         ptr = D[d0row + 1] + p;
         PROD_O(hi, lo, fo, ptr, 1)
-        pcm[0] = SHIFT(-MLZ(hi, lo));
+        pcm[0] = SHIFT(DENMAD_F_NEG(MLZ(hi, lo)));
       }
       else
       {
@@ -16831,7 +16870,7 @@ void synth_full(struct den_mad_synth *synth, struct den_mad_frame const *frame,
 
         ptr = D[d0row + 1] + p;
         PROD_O(hi, lo, fo, ptr, 0)
-        pcm[0] = SHIFT(-MLZ(hi, lo));
+        pcm[0] = SHIFT(DENMAD_F_NEG(MLZ(hi, lo)));
       }
 
       pcm  += 16;
