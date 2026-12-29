@@ -105,11 +105,20 @@ public struct StateLogSnapshot: Equatable, Sendable {
     /// key that is not `(sequence - 1) mod 64` is not a pin and never appears
     /// here, and an older record never replaces a newer one in its slot.
     public let pins: [DeviceMemoryPin]
+    /// The device's On-the-Go playlist (state-log type 10, key 1): the
+    /// content-hash low words in play order, resolved exactly as
+    /// `den_prefs_load_otg` in `firmware/den_prefs_otg.c` resolves them.
+    /// Empty when the device never saved an On-the-Go record, and also empty
+    /// when its last record was refused by `decodeOnTheGoPayload` — the C
+    /// visitor resets its status on every On-the-Go record, so a refused
+    /// last record fails the load rather than leaving an older list in place.
+    public let onTheGoHashes: [UInt64]
 
     public init(activeBank: Int, sequence: UInt32, rawRecordCount: Int,
                 resumes: [UInt64: UInt32], lastFailure: StateLogFailure?,
                 scrobbles: [StateLogScrobble],
-                pins: [DeviceMemoryPin] = []) {
+                pins: [DeviceMemoryPin] = [],
+                onTheGoHashes: [UInt64] = []) {
         self.activeBank = activeBank
         self.sequence = sequence
         self.rawRecordCount = rawRecordCount
@@ -117,6 +126,7 @@ public struct StateLogSnapshot: Equatable, Sendable {
         self.lastFailure = lastFailure
         self.scrobbles = scrobbles
         self.pins = pins
+        self.onTheGoHashes = onTheGoHashes
     }
 }
 
@@ -157,6 +167,18 @@ public enum StateLogReader {
     /// `DEN_PREFS_PIN_RING_SLOTS`: the firmware's pin ring has 64 slots, and a
     /// pin record is valid only when its frame key is `(sequence - 1) mod 64`.
     public static let pinRingSlots: UInt32 = 64
+
+    /// `DEN_PREFS_TYPE_OTG` / `DEN_PREFS_KEY_OTG` from `firmware/den_prefs.h`
+    /// and `firmware/den_prefs_otg.h`: the On-the-Go playlist is one atomic
+    /// record, type 10, key 1.
+    public static let onTheGoRecordType: UInt16 = 10
+    public static let onTheGoRecordKey: UInt32 = 1
+    /// `DEN_PREFS_OTG_HEADER_BYTES`: u32 version, u16 count, u16 reserved.
+    public static let onTheGoHeaderBytes = 8
+    /// `DEN_PREFS_OTG_MAX_TRACKS`: at most 120 hashes (968 bytes) ride in the
+    /// single record.
+    public static let onTheGoMaxTracks = 120
+    static let onTheGoVersion: UInt32 = 1
 
     static let bankMagic: UInt32 = 0x3142_4E44 // "DNB1" little-endian
     static let frameMagic: UInt32 = 0x3153_4E44 // "DNS1" little-endian
@@ -209,6 +231,41 @@ public enum StateLogReader {
         return try read(source: .memory(data), bankSize: bankSize)
     }
 
+    // MARK: - the On-the-Go record (type 10, key 1)
+
+    /// Decode one On-the-Go payload exactly as `otg_visit` in
+    /// `firmware/den_prefs_otg.c` validates it:
+    ///
+    ///   * at least the 8-byte header, with the little-endian `u32` version
+    ///     at offset 0 equal to 1 and the little-endian `u16` reserved field
+    ///     at offset 6 equal to zero;
+    ///   * the little-endian `u16` count at offset 4 at most 120, and a
+    ///     payload length of exactly `8 + count * 8` (968 bytes at most) —
+    ///     a truncated or padded payload is refused, not clamped;
+    ///   * `count` little-endian `u64` content hashes from offset 8, in play
+    ///     order, none of them zero.
+    ///
+    /// Returns nil when any rule fails: the record is refused. An empty list
+    /// is the valid 8-byte header with count zero.
+    public static func decodeOnTheGoPayload(_ payload: [UInt8]) -> [UInt64]? {
+        guard payload.count >= onTheGoHeaderBytes,
+              u32(payload, 0) == onTheGoVersion,
+              u16(payload, 6) == 0
+        else { return nil }
+        let count = Int(u16(payload, 4))
+        guard count <= onTheGoMaxTracks,
+              payload.count == onTheGoHeaderBytes + count * 8
+        else { return nil }
+        var hashes: [UInt64] = []
+        hashes.reserveCapacity(count)
+        for index in 0..<count {
+            let hash = u64(payload, onTheGoHeaderBytes + index * 8)
+            guard hash != 0 else { return nil }
+            hashes.append(hash)
+        }
+        return hashes
+    }
+
     // MARK: - the walk
 
     private static func read(source: Source, bankSize: Int) throws
@@ -234,7 +291,8 @@ public enum StateLogReader {
                                 resumes: scan.resumes,
                                 lastFailure: scan.lastFailure,
                                 scrobbles: scan.scrobbles,
-                                pins: scan.pins)
+                                pins: scan.pins,
+                                onTheGoHashes: scan.onTheGoHashes)
     }
 
     private struct BankHeader {
@@ -269,6 +327,7 @@ public enum StateLogReader {
         var lastFailure: StateLogFailure?
         var scrobbles: [StateLogScrobble] = []
         var pins: [DeviceMemoryPin] = []
+        var onTheGoHashes: [UInt64] = []
     }
 
     private struct LiveResume {
@@ -302,6 +361,7 @@ public enum StateLogReader {
         var scrobbleLive: [UInt32: LiveScrobble] = [:]
         var pinLive: [UInt32: LivePin] = [:]
         var newestPinSequence: UInt32 = 0
+        var onTheGoHashes: [UInt64] = []
 
         while offset + frameHeaderBytes <= bankSize {
             let headerData = try source.read(at: bankOffset + offset,
@@ -344,12 +404,14 @@ public enum StateLogReader {
             decode(type: type, key: key, payload: payload, order: order,
                    resumeLive: &resumeLive, failureLive: &failureLive,
                    scrobbleLive: &scrobbleLive, pinLive: &pinLive,
-                   newestPinSequence: &newestPinSequence)
+                   newestPinSequence: &newestPinSequence,
+                   onTheGoHashes: &onTheGoHashes)
             offset += frameHeaderBytes + Int(length)
         }
 
         var result = ScanResult()
         result.rawRecordCount = rawRecordCount
+        result.onTheGoHashes = onTheGoHashes
 
         for live in resumeLive.values {
             result.resumes[live.hash] = live.elapsed
@@ -397,7 +459,8 @@ public enum StateLogReader {
                                failureLive: inout [UInt32: LiveFailure],
                                scrobbleLive: inout [UInt32: LiveScrobble],
                                pinLive: inout [UInt32: LivePin],
-                               newestPinSequence: inout UInt32) {
+                               newestPinSequence: inout UInt32,
+                               onTheGoHashes: inout [UInt64]) {
         switch type {
         case 2 where payload.count == 12: // DEN_PREFS_TYPE_RESUME
             let high = u32(payload, 0)
@@ -440,6 +503,15 @@ public enum StateLogReader {
                 break
             }
             pinLive[key] = LivePin(order: order, pin: pin)
+        case 10 where key == 1: // DEN_PREFS_TYPE_OTG, DEN_PREFS_KEY_OTG
+            // `otg_visit` in firmware/den_prefs_otg.c: every On-the-Go record
+            // replaces the last one (the log's live-set rule for this
+            // (type, key)), and a record that fails validation refuses the
+            // load rather than leaving an older list in place — the visitor
+            // resets its status before validating — so a refused record
+            // clears the hashes here too. Records of other keys or types are
+            // not On-the-Go and never touch this list.
+            onTheGoHashes = decodeOnTheGoPayload(payload) ?? []
         default:
             break
         }

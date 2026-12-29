@@ -53,7 +53,8 @@ extension CompanionStore {
             sleepTimerMinutes: sleepTimerMinutes,
             batteryIconVisibility: batteryIconVisibility,
             playerLayout: playerLayout,
-            progressStyle: progressStyle
+            progressStyle: progressStyle,
+            playbackSpeed: playbackSpeed
         )
     }
 
@@ -100,6 +101,7 @@ extension CompanionStore {
         eqCustomBands = DeviceSettings.clampedEQBands(settings.eqCustomDB)
         sleepTimerMinutes = settings.sleepTimerMinutes
         batteryIconVisibility = settings.batteryIconVisibility
+        playbackSpeed = settings.playbackSpeed
         volume255 = settings.volume255
         settingsUpdatedUnixSeconds = settings.updatedUnixSeconds
         dirtySettingsFields = []
@@ -159,6 +161,9 @@ extension CompanionStore {
         }
         if !dirty.contains(.batteryIcon) {
             batteryIconVisibility = settings.batteryIconVisibility
+        }
+        if !dirty.contains(.playbackSpeed) {
+            playbackSpeed = settings.playbackSpeed
         }
         if !dirty.contains(.volume) { volume255 = settings.volume255 }
         settingsUpdatedUnixSeconds = max(settingsUpdatedUnixSeconds,

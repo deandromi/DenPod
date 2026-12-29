@@ -20,6 +20,16 @@ public struct LibraryArchaeologyView: View {
     @State private var report: ArchaeologyReport?
     @State private var statusMessage: String?
 
+    // MARK: Safe-fix state
+
+    /// The scan inputs, kept so the fix planner can reason about file URLs.
+    @State private var lastScanInputs: [ArchaeologyTrackInput] = []
+    /// The deterministic safe repairs the planner proposed for this report.
+    @State private var fixActions: [ArchaeologyFixAction] = []
+    @State private var showingFixConfirmation = false
+    @State private var isApplyingFixes = false
+    @State private var fixResultMessage: String?
+
     public init() {}
 
     public var body: some View {
@@ -121,6 +131,7 @@ public struct LibraryArchaeologyView: View {
     private var reportSection: some View {
         if let report {
             summaryBlock(report)
+            fixSummaryBar
 
             if report.findings.isEmpty {
                 Text("No findings to group. Run the scan again after changing the library or enabling the deep audio check.")
@@ -177,6 +188,143 @@ public struct LibraryArchaeologyView: View {
         .padding(.vertical, 18)
         .frame(maxWidth: .infinity, alignment: .leading)
         .denPodBlockHairline()
+    }
+
+    // MARK: - Safe fixes
+
+    /// A calm editorial bar summarising the safe repairs the planner found,
+    /// with a button that shows exactly what will change before anything is
+    /// written.
+    @ViewBuilder
+    private var fixSummaryBar: some View {
+        if !fixActions.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(fixSummaryText)
+                    .font(DenPodTheme.bodySerifFont)
+                    .foregroundStyle(DenPodTheme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Text("Audio samples are never touched — only metadata is rewritten, and every write is verified byte-for-byte before the original is replaced.")
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 14) {
+                    Button {
+                        showingFixConfirmation = true
+                    } label: {
+                        Text(isApplyingFixes ? "Applying…" : "Preview & Apply Safe Fixes")
+                            .font(DenPodTheme.infoFont)
+                    }
+                    .buttonStyle(.glass)
+                    .disabled(isApplyingFixes)
+
+                    if isApplyingFixes {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+
+                if let fixResultMessage {
+                    Text(fixResultMessage)
+                        .font(DenPodTheme.metaFont)
+                        .foregroundStyle(DenPodTheme.roomSync)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.horizontal, 28)
+            .padding(.vertical, 16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .denPodBlockHairline()
+            .confirmationDialog(
+                "Apply \(fixActions.count) safe repair\(fixActions.count == 1 ? "" : "s")?",
+                isPresented: $showingFixConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("Apply Safe Fixes") {
+                    Task { await applySafeFixes() }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text(fixConfirmationMessage)
+            }
+        }
+    }
+
+    /// A plain-language summary of what the planner proposes, e.g.
+    /// "3 safe metadata repairs ready (covers & disc numbering) — audio samples untouched".
+    private var fixSummaryText: String {
+        let coverCount = fixActions.filter {
+            if case .propagateCover = $0 { return true }
+            return false
+        }.count
+        let discCount = fixActions.filter {
+            if case .normalizeDiscNumbering = $0 { return true }
+            return false
+        }.count
+
+        var kinds: [String] = []
+        if coverCount > 0 { kinds.append("covers") }
+        if discCount > 0 { kinds.append("disc numbering") }
+        let kindText = kinds.joined(separator: " & ")
+
+        return "\(fixActions.count) safe metadata repair\(fixActions.count == 1 ? "" : "s") ready (\(kindText)) — audio samples untouched"
+    }
+
+    /// The explicit list of planned actions shown in the confirmation dialog.
+    private var fixConfirmationMessage: String {
+        let lines = fixActions.map { action -> String in
+            switch action {
+            case .propagateCover(let targetPath, _, let donorPath, _, let album, _):
+                return "• Cover: \(targetPath) ← \(donorPath) (\(album))"
+            case .normalizeDiscNumbering(let targetPath, _, let number, let total, let album, _):
+                let num = number.map(String.init) ?? "—"
+                let tot = total.map(String.init) ?? "—"
+                return "• Disc \(num)/\(tot): \(targetPath) (\(album))"
+            }
+        }
+        let preview = lines.prefix(12).joined(separator: "\n")
+        let overflow = fixActions.count > 12
+            ? "\n…and \(fixActions.count - 12) more" : ""
+        return "The following metadata changes will be written. Audio bytes are verified identical before each file is replaced.\n\n\(preview)\(overflow)"
+    }
+
+    /// Execute every planned action off the main actor, then report exact
+    /// succeeded/failed counts and re-scan so the report reflects the fixes.
+    private func applySafeFixes() async {
+        guard !isApplyingFixes, !fixActions.isEmpty else { return }
+        isApplyingFixes = true
+        fixResultMessage = nil
+        let actions = fixActions
+
+        let (succeeded, failed) = await Task.detached(priority: .userInitiated) {
+            () -> (Int, Int) in
+            var ok = 0
+            var fail = 0
+            for action in actions {
+                do {
+                    _ = try TagEditor.apply(action)
+                    ok += 1
+                } catch {
+                    fail += 1
+                }
+            }
+            return (ok, fail)
+        }.value
+
+        guard !Task.isCancelled else {
+            isApplyingFixes = false
+            return
+        }
+
+        isApplyingFixes = false
+        if failed == 0 {
+            fixResultMessage = "\(succeeded) repair\(succeeded == 1 ? "" : "s") applied — audio bytes verified identical. Re-scanning…"
+        } else {
+            fixResultMessage = "\(succeeded) applied, \(failed) failed. Re-scanning…"
+        }
+        fixActions = []
+        // Re-scan so the report reflects the repaired files.
+        scan()
     }
 
     private func severityCount(_ severity: ArchaeologySeverity,
@@ -312,6 +460,9 @@ public struct LibraryArchaeologyView: View {
 
         report = nil
         statusMessage = nil
+        lastScanInputs = []
+        fixActions = []
+        fixResultMessage = nil
         isLoading = false
     }
 
@@ -319,6 +470,7 @@ public struct LibraryArchaeologyView: View {
         guard !isScanning else { return }
         isScanning = true
         statusMessage = nil
+        fixResultMessage = nil
         let tracks = store.libraryTracks
         let root = store.monitor.connectedDevice?.mountURL
         let deep = deepCheck
@@ -337,9 +489,11 @@ public struct LibraryArchaeologyView: View {
                 let rawAlbum = info?.album.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let rawAlbumArtist = info?.albumArtist.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let duration = info.flatMap { $0.durationMS > 0 ? Int($0.durationMS) : nil }
-                let fileURL: URL? = deep
-                    ? LibraryMedia.fileURL(for: track, deviceRoot: root)
-                    : nil
+                // Always resolve the file URL: the scanner only opens it when
+                // `deep` is set, but the fix planner needs it to emit actions.
+                let source = store.sourceURL(for: track.contentHash)
+                let fileURL = LibraryMedia.fileURL(for: track, deviceRoot: root,
+                                                   sourceURL: source)
 
                 inputs.append(ArchaeologyTrackInput(
                     contentHash: track.contentHash,
@@ -367,6 +521,8 @@ public struct LibraryArchaeologyView: View {
             guard !Task.isCancelled else { return }
             report = scanned
             statusMessage = scanned.summaryText
+            lastScanInputs = inputs
+            fixActions = ArchaeologyFixPlanner.plan(report: scanned, tracks: inputs)
         }
     }
 }

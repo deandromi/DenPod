@@ -326,6 +326,7 @@ public enum DiscoverSection: String, CaseIterable, Identifiable, Sendable {
 }
 
 public struct DiscoverHubView: View {
+    @Environment(CompanionStore.self) private var store
     @State private var section: DiscoverSection = .journey
 
     public init() {}
@@ -334,6 +335,8 @@ public struct DiscoverHubView: View {
         VStack(alignment: .leading, spacing: 0) {
             header
             sectionPicker
+            onTheGoStrip
+            BatchSonicDNABar()
 
             Group {
                 switch section {
@@ -391,5 +394,48 @@ public struct DiscoverHubView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(DenPodTheme.canvas)
         .denPodBlockHairline()
+    }
+
+    /// The calm editorial strip shown when the device's On-the-Go playlist
+    /// (state-log type 10, key 1) was imported: one click turns it into a
+    /// local playlist or a mixtape document. Nothing is written back to the
+    /// iPod — the strip says so in plain words.
+    @ViewBuilder
+    private var onTheGoStrip: some View {
+        if !store.onTheGoHashes.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("On-the-Go from iPod")
+                    .font(DenPodTheme.headingFont)
+                    .foregroundStyle(DenPodTheme.ink)
+
+                Text(onTheGoDetail)
+                    .font(DenPodTheme.infoFont)
+                    .foregroundStyle(DenPodTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack(spacing: 12) {
+                    Button("Import as Playlist") {
+                        store.importOnTheGoAsPlaylist(name: "On-the-Go from iPod")
+                    }
+                    .buttonStyle(.glassProminent)
+                    .tint(store.accent.color)
+
+                    Button("Import as Mixtape") {
+                        store.importOnTheGoAsMixtape(title: "On-the-Go from iPod")
+                    }
+                    .buttonStyle(.glass)
+                }
+            }
+            .padding(.horizontal, 28)
+            .padding(.vertical, 14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(DenPodTheme.canvas)
+            .denPodBlockHairline()
+        }
+    }
+
+    private var onTheGoDetail: String {
+        let count = store.onTheGoHashes.count
+        return "\(count) track\(count == 1 ? "" : "s") saved on the device. Import them here — nothing is written back to the iPod."
     }
 }

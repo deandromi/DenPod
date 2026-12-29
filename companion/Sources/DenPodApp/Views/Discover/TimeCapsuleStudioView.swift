@@ -21,6 +21,8 @@ struct TimeCapsuleStudioView: View {
     @State private var label = ""
     @State private var diff: TimeCapsuleDiff?
     @State private var statusMessage: String?
+    @State private var isShowingArchiveExport = false
+    @State private var archiveExportSubject: ArchiveExportSubject?
 
     /// DJ2: capture consumes `infos`, so it waits for metadata readiness.
     private var readiness: DiscoverLibraryReadiness {
@@ -55,6 +57,11 @@ struct TimeCapsuleStudioView: View {
         }
         .onChange(of: store.playlists) { _, _ in
             updateDiff()
+        }
+        .sheet(isPresented: $isShowingArchiveExport) {
+            if let subject = archiveExportSubject {
+                ArchiveExportSheet(subject: subject)
+            }
         }
     }
 
@@ -143,6 +150,14 @@ struct TimeCapsuleStudioView: View {
                     .font(DenPodTheme.infoFont)
                     .foregroundStyle(DenPodTheme.ink)
                     .monospacedDigit()
+
+                HStack(spacing: 10) {
+                    DiscoverActionButton(
+                        title: "Export Capsule Archive & PDF…",
+                        systemImage: "archivebox",
+                        action: { exportArchive(snapshot) })
+                        .disabled(snapshot.tracks.isEmpty)
+                }
 
                 if let diff {
                     diffView(diff)
@@ -302,6 +317,17 @@ struct TimeCapsuleStudioView: View {
             statusMessage = "Deleted “\(snapshot.label)”."
         } else {
             statusMessage = "That snapshot couldn’t be deleted."
+        }
+    }
+
+    private func exportArchive(_ snapshot: TimeCapsuleSnapshot) {
+        Task {
+            let tracks = await ArchiveTrackInputResolver.resolve(
+                snapshot: snapshot, store: store, infos: infos)
+            archiveExportSubject = .timeCapsule(
+                snapshot: snapshot,
+                tracks: tracks)
+            isShowingArchiveExport = true
         }
     }
 }

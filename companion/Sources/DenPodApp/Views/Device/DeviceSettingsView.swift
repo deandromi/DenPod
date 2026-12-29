@@ -120,8 +120,20 @@ public struct DeviceSettingsView: View {
                     }
 
                     settingRow("Volume limit",
-                               detail: "Caps maximum headphone output level.") {
+                               detail: "Caps maximum headphone output level. The settings file carries the firmware's Off/On flag (byte 12 accepts only 0 or 1); the iPod's own settings row offers the finer levels.") {
                         toggle("Volume limit", isOn: volumeLimitBinding(for: store))
+                    }
+
+                    settingRow("Playback speed",
+                               detail: "The playback rate the iPod uses, from 0.85x to 1.5x. Written to settings.bin byte 36 as one of the firmware's five levels.") {
+                        Picker("Playback speed", selection: playbackSpeedBinding(for: store)) {
+                            ForEach(DeviceSettings.DevicePlaybackSpeed.allCases) { speed in
+                                Text(speed.displayName).tag(speed)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 300)
                     }
 
                     settingRow("Sleep timer",
@@ -560,6 +572,17 @@ public struct DeviceSettingsView: View {
             get: { store.volumeLimitEnabled },
             set: {
                 store.volumeLimitEnabled = $0
+                store.markSettingsChanged()
+            }
+        )
+    }
+
+    private func playbackSpeedBinding(for store: CompanionStore)
+        -> Binding<DeviceSettings.DevicePlaybackSpeed> {
+        Binding(
+            get: { store.playbackSpeed },
+            set: {
+                store.playbackSpeed = $0
                 store.markSettingsChanged()
             }
         )

@@ -582,6 +582,10 @@ public final class DenPodSimulatorController {
     public private(set) var screenImage: CGImage?
     public private(set) var isRunning = false
     public private(set) var loadError: String?
+    /// The path `libdenpod_sim.dylib` was loaded from once `start()`
+    /// succeeded, nil otherwise — the window's clear "the simulator library
+    /// is loaded" status line, and the diagnostic when it is not.
+    public private(set) var loadedLibraryPath: String?
     public private(set) var status = SimTelemetry.empty
 
     /// The speaker's mute, separate from the firmware's codec mute. The audio
@@ -628,6 +632,7 @@ public final class DenPodSimulatorController {
     public func start() {
         guard !isRunning else { return }
         loadError = nil
+        loadedLibraryPath = nil
 
         let loaded: DenPodSimLibrary
         do {
@@ -648,6 +653,7 @@ public final class DenPodSimulatorController {
         }
 
         library = loaded
+        loadedLibraryPath = loaded.path
         loaded.setAudioPacing(true)
         status = loaded.readStatus()
         lastFrameHash = 0
@@ -667,6 +673,7 @@ public final class DenPodSimulatorController {
         audioOutput = nil
         library?.stop()
         library = nil
+        loadedLibraryPath = nil
         isRunning = false
         holdActive = false
         lastFrameHash = 0

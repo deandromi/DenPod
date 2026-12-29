@@ -10,6 +10,8 @@ struct EditorialHeaderView: View {
     @Environment(CompanionStore.self) private var store
     let model: EditorialDetailModel
 
+    @State private var tagEditorModel: TagEditorSheetModel?
+
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             LibraryCoverView(track: model.selection.primaryTrack, size: 220)
@@ -69,6 +71,15 @@ struct EditorialHeaderView: View {
                     .font(DenPodTheme.metaFont)
                     .foregroundStyle(DenPodTheme.muted)
 
+                    if canEditTags {
+                        Button("Edit Tags & Cover") {
+                            openTagEditor()
+                        }
+                        .buttonStyle(.plain)
+                        .font(DenPodTheme.metaFont)
+                        .foregroundStyle(DenPodTheme.ink)
+                    }
+
                     if hasScheduledRemoval {
                         Text("Removal scheduled for next sync")
                             .font(DenPodTheme.metaFont)
@@ -89,6 +100,9 @@ struct EditorialHeaderView: View {
         .padding(.bottom, 26)
         .frame(maxWidth: .infinity, alignment: .leading)
         .denPodBlockHairline()
+        .sheet(item: $tagEditorModel) { sheetModel in
+            TagEditorSheet(model: sheetModel)
+        }
     }
 
     private var removalLabel: String {
@@ -103,6 +117,46 @@ struct EditorialHeaderView: View {
         return model.selection.tracks.contains {
             DenPodLibraryPresentation.isRemovalScheduled($0, pendingPaths: pending)
         }
+    }
+
+    // MARK: - Tag editing
+
+    /// Whether the primary track's file is reachable for tag editing.
+    private var canEditTags: Bool {
+        guard let track = model.selection.primaryTrack else { return false }
+        let root = store.monitor.connectedDevice?.mountURL
+        let source = store.sourceURL(for: track.contentHash)
+        return LibraryMedia.fileURL(for: track, deviceRoot: root, sourceURL: source) != nil
+    }
+
+    /// Resolve the primary track's file and any batch tracks, then present the
+    /// sheet. For an album or artist selection the remaining tracks are passed
+    /// as a batch so one save updates the whole group.
+    private func openTagEditor() {
+        guard let primary = model.selection.primaryTrack else { return }
+        let root = store.monitor.connectedDevice?.mountURL
+        let source = store.sourceURL(for: primary.contentHash)
+        guard let fileURL = LibraryMedia.fileURL(for: primary, deviceRoot: root,
+                                                  sourceURL: source) else { return }
+
+        let others = model.selection.tracks.filter { $0.contentHash != primary.contentHash }
+        var batchURLs: [ContentHash: URL] = [:]
+        for track in others {
+            let trackSource = store.sourceURL(for: track.contentHash)
+            if let url = LibraryMedia.fileURL(for: track, deviceRoot: root,
+                                              sourceURL: trackSource) {
+                batchURLs[track.contentHash] = url
+            }
+        }
+
+        tagEditorModel = TagEditorSheetModel(
+            track: primary,
+            fileURL: fileURL,
+            batchTracks: others,
+            batchFileURLs: batchURLs,
+            onSaved: {
+                Task { await model.load(store: store) }
+            })
     }
 }
 

@@ -17,9 +17,11 @@ import DenPodCompanion
 
 public struct ContentView: View {
     @Environment(CompanionStore.self) private var store
+    @Environment(\.openWindow) private var openWindow
 
     @State private var isImporting = false
     @State private var isShowingStorage = false
+    @State private var isShowingWatchFolder = false
     @State private var isEjecting = false
     @State private var statusBanner: String?
     @State private var isDropTargeted = false
@@ -66,6 +68,10 @@ public struct ContentView: View {
         .toolbar { toolbar }
         .sheet(isPresented: $isShowingStorage) {
             StorageBreakdownView()
+                .environment(store)
+        }
+        .sheet(isPresented: $isShowingWatchFolder) {
+            WatchFolderPanelView()
                 .environment(store)
         }
         .fileImporter(
@@ -310,11 +316,25 @@ public struct ContentView: View {
 
         ToolbarItemGroup(placement: .primaryAction) {
             Button {
+                openWindow(id: "denpod-simulator")
+            } label: {
+                Label("Simulator", systemImage: "ipod")
+            }
+            .help("Open the live iPod simulator (⇧⌘S)")
+
+            Button {
                 isImporting = true
             } label: {
                 Label("Add Files", systemImage: "plus")
             }
             .help("Add audio files")
+
+            Button {
+                isShowingWatchFolder = true
+            } label: {
+                Label("Watch Folder", systemImage: "folder.badge.plus")
+            }
+            .help("Watch a Mac folder for new music")
 
             Button {
                 Task { @MainActor in

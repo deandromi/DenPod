@@ -106,6 +106,7 @@ public final class CompanionStore {
         public static let eqCustom = SettingsFields(rawValue: 1 << 13)
         public static let playerLayout = SettingsFields(rawValue: 1 << 14)
         public static let progressStyle = SettingsFields(rawValue: 1 << 15)
+        public static let playbackSpeed = SettingsFields(rawValue: 1 << 16)
     }
 
     public var convertAllToAAC320: Bool = false {
@@ -158,6 +159,13 @@ public final class CompanionStore {
     }
     public var volumeLimitEnabled: Bool = false {
         didSet { noteSettingsFieldEdited(.volumeLimit) }
+    }
+    /// The playback rate written to `settings.bin` byte 36 — the firmware's
+    /// five levels, `DeviceSettings.DevicePlaybackSpeed`. Like every settings
+    /// field here, an edit marks the field dirty so a device read in flight
+    /// cannot overwrite it.
+    public var playbackSpeed: DeviceSettings.DevicePlaybackSpeed = .normal {
+        didSet { noteSettingsFieldEdited(.playbackSpeed) }
     }
     public var equalizerPreset: String = "Off" {
         didSet { noteSettingsFieldEdited(.eqPreset) }
@@ -269,6 +277,15 @@ public final class CompanionStore {
     /// it is a view of imported data, never a second library (§7.3).
     public internal(set) var listeningHistory: ListeningHistorySummary = .empty
     public internal(set) var lastStateLogFailure: StateLogFailure?
+    /// The On-the-Go playlist the device last saved (state-log type 10, key
+    /// 1), as content-hash low words in play order. Derived from the retained
+    /// state-log snapshot, so it appears after a 0xDF import and never claims
+    /// a list the device did not write. The import also updates observed
+    /// state (`statusMessage`, `listeningHistory`), which is what re-renders
+    /// the views that read this.
+    public var onTheGoHashes: [UInt64] {
+        lastStateLogSnapshot?.onTheGoHashes ?? []
+    }
     /// Fetched cover art by content hash, bounded to the 64 most recent
     /// entries: `didSet` tracks insertion order in `fetchedCoverOrder` and
     /// evicts the oldest past the cap, so a long session cannot grow this
@@ -321,6 +338,33 @@ public final class CompanionStore {
     /// `activeManifest` (which an online feed may replace) so bundled-artifact
     /// verification always has the manifest matching the bundle.
     public internal(set) var bundledManifest: UpdateManifest?
+
+    // MARK: - watch folder and batch Sonic DNA state
+
+    /// The persisted watch-folder configuration, loaded by
+    /// `loadWatchFolderState()` when a panel asks for it. Nil until loaded or
+    /// when no folder has ever been chosen.
+    public internal(set) var watchFolderConfig: WatchFolderConfig?
+    /// New or changed audio files the last watch-folder scan found and the
+    /// person has not imported yet. Replaced, never appended, on each scan:
+    /// the diff is always computed against the last committed snapshot, so
+    /// un-imported files stay listed until the person imports them.
+    public internal(set) var watchInboxURLs: [URL] = []
+    public internal(set) var watchFolderStatus: String?
+    public internal(set) var isScanningWatchFolder = false
+    public internal(set) var isWatchingFolderAutomatically = false
+
+    /// The live batch Sonic DNA progress, nil until a batch has started.
+    public internal(set) var batchAnalysisProgress: BatchAnalysisProgress?
+    /// The CPU budget the next batch starts with and a running batch is
+    /// retuned to through `setBatchBudget(_:)`.
+    public internal(set) var batchAnalysisBudget: BatchAnalysisBudget = .balanced
+    public internal(set) var batchAnalysisStatus: String?
+
+    @ObservationIgnored var watchFolderMonitor: LibraryWatchFolderMonitor?
+    @ObservationIgnored var watchFolderMonitorPath: String?
+    @ObservationIgnored var batchAnalyzer: BatchSonicDNAAnalyzer?
+    @ObservationIgnored var batchRunInFlight = false
 
     /// Where §7.8's startup check looks for a release when the environment does
     /// not point somewhere else: the manifest published with the project's

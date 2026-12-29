@@ -35,6 +35,8 @@ struct MixtapeStudioView: View {
     @State private var document = MixtapeDocument(title: "Untitled Mixtape")
     @State private var selectedTrackHash: ContentHash?
     @State private var statusMessage: String?
+    @State private var isShowingArchiveExport = false
+    @State private var archiveExportSubject: ArchiveExportSubject?
 
     private var orderedTracks: [DiscoverTrackInfo] {
         DiscoverLibrary.orderedTracks(store.libraryTracks, infos: infos)
@@ -65,6 +67,11 @@ struct MixtapeStudioView: View {
         }
         .onChange(of: infos.count) { _, _ in
             ensureTrackSelection()
+        }
+        .sheet(isPresented: $isShowingArchiveExport) {
+            if let subject = archiveExportSubject {
+                ArchiveExportSheet(subject: subject)
+            }
         }
     }
 
@@ -175,6 +182,11 @@ struct MixtapeStudioView: View {
                 DiscoverActionButton(title: "Export .denpod-mixtape",
                                      systemImage: "square.and.arrow.up",
                                      action: exportMixtape)
+
+                DiscoverActionButton(title: "Export Archive & PDF Booklet…",
+                                     systemImage: "archivebox",
+                                     action: exportArchive)
+                    .disabled(document.sideA.isEmpty && document.sideB.isEmpty)
             }
         }
     }
@@ -311,6 +323,22 @@ struct MixtapeStudioView: View {
             statusMessage = "Exported \(url.lastPathComponent)."
         } catch {
             statusMessage = "Couldn’t export the mixtape: \(error.localizedDescription)"
+        }
+    }
+
+    private func exportArchive() {
+        Task {
+            let tracks = await ArchiveTrackInputResolver.resolve(
+                mixtape: document, store: store, infos: infos)
+            // Transition cues are matched by content hash at export time; the
+            // studio does not plan them itself, so the archive carries an
+            // empty cue list unless the document's own transition notes
+            // supply one.
+            archiveExportSubject = .mixtape(
+                document: document,
+                tracks: tracks,
+                transitionCues: [])
+            isShowingArchiveExport = true
         }
     }
 }

@@ -41,6 +41,50 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         }
     }
 
+    /// The five playback rates `settings.bin` byte 36 carries
+    /// (`DEN_PREFS_SETTINGS_BIN_SPEED_OFFSET` in `firmware/den_prefs.h`).
+    ///
+    /// The raw value is the firmware's own level index and the labels are
+    /// `shared/ui/den_ui_router_settings.c`'s `den_ui_settings_speed` row
+    /// verbatim. `rate` is the Q16.16 step over 65536 from
+    /// `shared/services/audio/den_audio_speed.c`'s table
+    /// (`{65536, 55706, 75366, 81920, 98304}`). The C decoder refuses a byte
+    /// at or above `DEN_PREFS_PLAYBACK_SPEED_LEVELS` (5), so `decodeBinary`
+    /// refuses anything outside these five cases rather than clamping it.
+    /// Byte 36 was reserved zero before the setting existed, so an old binary
+    /// decodes to `.normal` and the binary version stays 1.
+    public enum DevicePlaybackSpeed: UInt8, Codable, CaseIterable, Identifiable, Sendable {
+        case normal = 0
+        case slow = 1
+        case brisk = 2
+        case fast = 3
+        case fastest = 4
+
+        public var id: UInt8 { rawValue }
+
+        /// The playback rate as a multiplier; 1.0 is unity.
+        public var rate: Double {
+            switch self {
+            case .normal: return 1.0
+            case .slow: return 0.85
+            case .brisk: return 1.15
+            case .fast: return 1.25
+            case .fastest: return 1.5
+            }
+        }
+
+        /// The firmware settings row's own label.
+        public var displayName: String {
+            switch self {
+            case .normal: return "1.0x"
+            case .slow: return "0.85x"
+            case .brisk: return "1.15x"
+            case .fast: return "1.25x"
+            case .fastest: return "1.5x"
+            }
+        }
+    }
+
     public enum BacklightTimeout: UInt8, Codable, CaseIterable, Identifiable, Sendable {
         case seconds5 = 0
         case seconds15 = 1
@@ -209,6 +253,15 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
     public static let eqBandCount = 5
     public static let eqMinDB: Int8 = -12
     public static let eqMaxDB: Int8 = 12
+    /// `settings.bin` byte 12, the volume limit. The firmware's decoder
+    /// (`den_prefs_decode_settings_bin` in `firmware/den_prefs_import.c`)
+    /// accepts only 0 or 1 here — the legacy Off/On flag — even though the
+    /// device's own settings row offers six levels from its state log, so
+    /// this offset's domain is exactly `0...1` on the wire.
+    public static let volumeLimitByteOffset = 12
+    /// `settings.bin` byte 36, the playback speed level
+    /// (`DEN_PREFS_SETTINGS_BIN_SPEED_OFFSET`). Domain `0...4`.
+    public static let playbackSpeedByteOffset = 36
 
     public var accentIndex: UInt8
     public var backlight: BacklightTimeout
@@ -247,6 +300,9 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
     /// timer at byte 32; bytes 24..31 are `updatedUnixSeconds` and are not
     /// touched by this setting).
     public var batteryIconVisibility: BatteryIconVisibility
+    /// The playback rate in `settings.bin` byte 36. Zero (1.0x) is both the
+    /// default and the value an older binary carries in its reserved byte.
+    public var playbackSpeed: DevicePlaybackSpeed
 
     public init(
         accentIndex: UInt8 = 0,
@@ -266,7 +322,8 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         sleepTimerMinutes: Int = 0,
         batteryIconVisibility: BatteryIconVisibility = .whenCharging,
         playerLayout: PlayerLayout = .besideCover,
-        progressStyle: ProgressStyle = .studio
+        progressStyle: ProgressStyle = .studio,
+        playbackSpeed: DevicePlaybackSpeed = .normal
     ) {
         self.accentIndex = min(accentIndex, 4)
         self.backlight = backlight
@@ -286,6 +343,7 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         self.playerLayout = playerLayout
         self.progressStyle = progressStyle
         self.batteryIconVisibility = batteryIconVisibility
+        self.playbackSpeed = playbackSpeed
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -305,6 +363,7 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         case updatedUnixSeconds
         case sleepTimerMinutes
         case batteryIconVisibility, playerLayout, progressStyle
+        case playbackSpeed
     }
 
     /// `settings.json` is read from volumes written by older companions, so a
@@ -337,7 +396,8 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
                 BatteryIconVisibility.self, forKey: .batteryIconVisibility)
                 ?? .whenCharging,
             playerLayout: try container.decodeIfPresent(PlayerLayout.self, forKey: .playerLayout) ?? .besideCover,
-            progressStyle: try container.decodeIfPresent(ProgressStyle.self, forKey: .progressStyle) ?? .studio
+            progressStyle: try container.decodeIfPresent(ProgressStyle.self, forKey: .progressStyle) ?? .studio,
+            playbackSpeed: try container.decodeIfPresent(DevicePlaybackSpeed.self, forKey: .playbackSpeed) ?? .normal
         )
     }
 
@@ -400,6 +460,10 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         block[33] = batteryIconVisibility.rawValue
         block[34] = playerLayout.rawValue
         block[35] = progressStyle.rawValue
+        // Byte 36 was reserved zero before playback speed existed; zero is
+        // both that legacy value and 1.0x, so version 1 stays readable by
+        // old firmware, which simply never reads the byte.
+        block[Self.playbackSpeedByteOffset] = playbackSpeed.rawValue
 
         let crc = RecordCRC32C.checksum(block[0..<60], seed: 0)
         RecordBytes.put(crc, into: &block, at: 60)
@@ -434,6 +498,15 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         }
         guard let repeatMode = RepeatMode(rawValue: block[11]) else {
             throw CodecError.invalidField("repeatMode")
+        }
+        // Byte 12 is the volume limit. The firmware's settings.bin decoder
+        // refuses a byte above 1 (`bytes[12] > 1u` in den_prefs_import.c) —
+        // the wire format carries the legacy Off/On flag even though the
+        // device's own settings row cycles six levels from its state log —
+        // so this decoder refuses the same bytes rather than guessing a
+        // level the firmware would reject whole-blob anyway.
+        guard block[Self.volumeLimitByteOffset] <= 1 else {
+            throw CodecError.invalidField("volumeLimit")
         }
         guard let eqPreset = EQPreset(rawValue: block[13]) else {
             throw CodecError.invalidField("eqPreset")
@@ -470,6 +543,12 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         guard let progressStyle = ProgressStyle(rawValue: block[35]) else {
             throw CodecError.invalidField("progressStyle")
         }
+        // Byte 36 carries the playback speed level; the C decoder refuses
+        // anything at or above DEN_PREFS_PLAYBACK_SPEED_LEVELS (5), so an
+        // unknown byte is refused here too rather than clamped to 1.0x.
+        guard let playbackSpeed = DevicePlaybackSpeed(rawValue: block[Self.playbackSpeedByteOffset]) else {
+            throw CodecError.invalidField("playbackSpeed")
+        }
         let flags = RecordBytes.u16(block, at: 6)
         var bands = [Int8](repeating: 0, count: eqBandCount)
         for index in 0..<eqBandCount {
@@ -495,7 +574,8 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
             sleepTimerMinutes: Int(block[32]),
             batteryIconVisibility: batteryIconVisibility,
             playerLayout: playerLayout,
-            progressStyle: progressStyle
+            progressStyle: progressStyle,
+            playbackSpeed: playbackSpeed
         )
     }
 }
@@ -503,6 +583,10 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
 /// The battery icon visibility setting, also reachable without the
 /// `DeviceSettings` prefix.
 public typealias BatteryIconVisibility = DeviceSettings.BatteryIconVisibility
+
+/// The playback speed setting, also reachable without the `DeviceSettings`
+/// prefix.
+public typealias DevicePlaybackSpeed = DeviceSettings.DevicePlaybackSpeed
 
 /// Reads and writes `.denpod/settings.json` and `.denpod/settings.bin` on a device volume.
 public enum DeviceSettingsStore {

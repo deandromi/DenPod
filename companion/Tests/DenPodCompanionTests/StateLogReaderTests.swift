@@ -512,4 +512,130 @@ final class StateLogReaderTests: XCTestCase {
             bankSize: bankSize)
         XCTAssertEqual(fromSlice, fromData)
     }
+
+    // MARK: - the On-the-Go record (type 10, key 1)
+
+    private let otgType: UInt16 = 10
+
+    /// The payload `den_prefs_save_otg` writes: u32 version 1, u16 count,
+    /// u16 reserved zero, then the count u64 hashes, all little-endian.
+    private func otgPayload(hashes: [UInt64], version: UInt32 = 1,
+                            count: UInt16? = nil, reserved: UInt16 = 0) -> Data {
+        var payload = [UInt8](repeating: 0, count: 8 + hashes.count * 8)
+        RecordBytes.put(version, into: &payload, at: 0)
+        RecordBytes.put(count ?? UInt16(hashes.count), into: &payload, at: 4)
+        RecordBytes.put(reserved, into: &payload, at: 6)
+        for (index, hash) in hashes.enumerated() {
+            RecordBytes.put(hash, into: &payload, at: 8 + index * 8)
+        }
+        return Data(payload)
+    }
+
+    private func readPartition(frames: [(type: UInt16, key: UInt32, payload: Data)]) throws
+        -> StateLogSnapshot {
+        let partition = StateLogFormatter.encodePartition(
+            bank0Frames: frames, bankSize: bankSize)
+        return try StateLogReader.read(data: partition, bankSize: bankSize)
+    }
+
+    func testOnTheGoRecordDecodesHashesInPlayOrder() throws {
+        let hashes: [UInt64] = [0x1111_2222_3333_4444, 0x5555_6666_7777_8888, 0x9999_AAAA_BBBB_CCCC]
+        let snapshot = try readPartition(frames: [
+            frame(otgType, key: 1, payload: otgPayload(hashes: hashes))
+        ])
+        XCTAssertEqual(snapshot.onTheGoHashes, hashes)
+    }
+
+    func testOnTheGoEmptyListIsAValidEightByteHeader() throws {
+        let snapshot = try readPartition(frames: [
+            frame(otgType, key: 1, payload: otgPayload(hashes: []))
+        ])
+        XCTAssertEqual(snapshot.onTheGoHashes, [])
+        XCTAssertEqual(StateLogReader.decodeOnTheGoPayload([UInt8](otgPayload(hashes: []))),
+                       [UInt64]())
+    }
+
+    func testOnTheGoAbsenceAndForeignRecordsLeaveTheListEmpty() throws {
+        let noRecord = try readPartition(frames: [])
+        XCTAssertTrue(noRecord.onTheGoHashes.isEmpty)
+
+        // Type 10 with another key, and another type with key 1, are not
+        // On-the-Go records and never touch the list.
+        let hashes: [UInt64] = [0xDEAD_BEEF]
+        let foreign = try readPartition(frames: [
+            frame(otgType, key: 2, payload: otgPayload(hashes: hashes)),
+            frame(9, key: 1, payload: otgPayload(hashes: hashes)),
+        ])
+        XCTAssertTrue(foreign.onTheGoHashes.isEmpty)
+    }
+
+    func testOnTheGoRefusesCorruptAndTruncatedPayloads() throws {
+        let valid = [UInt8](otgPayload(hashes: [0x1111, 0x2222]))
+
+        // Count above DEN_PREFS_OTG_MAX_TRACKS (120).
+        var tooMany = [UInt8](otgPayload(hashes: [0x1111]))
+        RecordBytes.put(UInt16(121), into: &tooMany, at: 4)
+        XCTAssertNil(StateLogReader.decodeOnTheGoPayload(tooMany))
+
+        // Payload length that is not exactly 8 + count * 8 (truncated here).
+        XCTAssertNil(StateLogReader.decodeOnTheGoPayload(Array(valid.dropLast(8))))
+        // …or padded.
+        XCTAssertNil(StateLogReader.decodeOnTheGoPayload(valid + [0]))
+
+        // Wrong version, non-zero reserved, truncated header.
+        XCTAssertNil(StateLogReader.decodeOnTheGoPayload(
+            [UInt8](otgPayload(hashes: [0x1111], version: 2))))
+        XCTAssertNil(StateLogReader.decodeOnTheGoPayload(
+            [UInt8](otgPayload(hashes: [0x1111], reserved: 1))))
+        XCTAssertNil(StateLogReader.decodeOnTheGoPayload(Array(valid.prefix(7))))
+
+        // A zero hash is refused, exactly as otg_visit refuses it.
+        XCTAssertNil(StateLogReader.decodeOnTheGoPayload(
+            [UInt8](otgPayload(hashes: [0x1111, 0]))))
+
+        // The count field lying about the payload length.
+        var lyingCount = [UInt8](otgPayload(hashes: [0x1111]))
+        RecordBytes.put(UInt16(2), into: &lyingCount, at: 4)
+        XCTAssertNil(StateLogReader.decodeOnTheGoPayload(lyingCount))
+    }
+
+    func testOnTheGoLastRecordWinsAndARefusedLastRecordClearsTheList() throws {
+        let first: [UInt64] = [0x1111]
+        let second: [UInt64] = [0x2222, 0x3333]
+
+        // Two valid records: the later one is the live list.
+        let both = try readPartition(frames: [
+            frame(otgType, key: 1, payload: otgPayload(hashes: first)),
+            frame(otgType, key: 1, payload: otgPayload(hashes: second)),
+        ])
+        XCTAssertEqual(both.onTheGoHashes, second)
+
+        // A refused record after a valid one: otg_visit resets its status on
+        // every On-the-Go record, so the refused last record fails the load
+        // rather than leaving the older list in place.
+        var corrupt = [UInt8](otgPayload(hashes: [0x4444]))
+        RecordBytes.put(UInt32(2), into: &corrupt, at: 0) // wrong version
+        let refusedLast = try readPartition(frames: [
+            frame(otgType, key: 1, payload: otgPayload(hashes: first)),
+            frame(otgType, key: 1, payload: Data(corrupt)),
+        ])
+        XCTAssertTrue(refusedLast.onTheGoHashes.isEmpty)
+
+        // …and a valid record after a refused one recovers.
+        let recovered = try readPartition(frames: [
+            frame(otgType, key: 1, payload: Data(corrupt)),
+            frame(otgType, key: 1, payload: otgPayload(hashes: second)),
+        ])
+        XCTAssertEqual(recovered.onTheGoHashes, second)
+    }
+
+    func testOnTheGoMaximumSizeRecordFits() throws {
+        let hashes = (1...120).map { UInt64($0) }
+        let payload = otgPayload(hashes: hashes)
+        XCTAssertEqual(payload.count, 8 + 120 * 8)
+        let snapshot = try readPartition(frames: [
+            frame(otgType, key: 1, payload: payload)
+        ])
+        XCTAssertEqual(snapshot.onTheGoHashes, hashes)
+    }
 }

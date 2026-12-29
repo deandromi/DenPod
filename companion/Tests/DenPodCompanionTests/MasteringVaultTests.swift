@@ -4,9 +4,17 @@ import XCTest
 final class MasteringVaultTests: XCTestCase {
 
     private func makeEnvelope(count: Int = 64) -> [Float] {
+        // Each step is an explicitly typed local: the single nested
+        // expression this used to be (Float(0.2 + 0.6 * abs(sin(...)) +
+        // 0.15 * cos(...))) exceeds the type-checker's time budget on some
+        // toolchains (macOS 26 CI). The arithmetic order is unchanged, so the
+        // samples are bit-identical to the original expression.
         (0..<count).map { index in
-            Float(0.2 + 0.6 * abs(sin(Double(index) * 0.37)) +
-                  0.15 * cos(Double(index) * 0.11))
+            let position = Double(index)
+            let primary: Double = 0.6 * abs(sin(position * 0.37))
+            let secondary: Double = 0.15 * cos(position * 0.11)
+            let sample: Double = 0.2 + primary + secondary
+            return Float(sample)
         }
     }
 

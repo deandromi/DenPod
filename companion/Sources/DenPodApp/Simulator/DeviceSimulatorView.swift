@@ -96,6 +96,7 @@ public struct DeviceSimulatorView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var toastMessage: String?
     @State private var toastTask: Task<Void, Never>?
+    @State private var didAutoLoadStagedLibrary = false
     @FocusState private var keyboardFocused: Bool
 
     private static let bodyWidth: CGFloat = 388
@@ -161,6 +162,14 @@ public struct DeviceSimulatorView: View {
         .toolbar(removing: .title)
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .toolbar {
+            ToolbarItem(placement: .principal) {
+                Text(simulatorStatusText)
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+                    .lineLimit(1)
+                    .help(controller.loadedLibraryPath ?? simulatorStatusText)
+            }
+
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
                     controller.audioMuted.toggle()
@@ -275,12 +284,45 @@ public struct DeviceSimulatorView: View {
         .onAppear {
             controller.start()
             keyboardFocused = true
+            autoLoadStagedLibraryIfNeeded()
         }
         .onDisappear {
             toastTask?.cancel()
             toastTask = nil
+            didAutoLoadStagedLibrary = false
             controller.releaseAllButtons()
             controller.stop()
+        }
+    }
+
+    /// The clear one-line status of the simulator library: loaded (with the
+    /// mounted volume), unavailable (the panel shows the reason), or starting.
+    private var simulatorStatusText: String {
+        if controller.isRunning {
+            return "libdenpod_sim.dylib loaded — \(controller.mountedVolumeLabel)"
+        }
+        if controller.loadError != nil {
+            return "Simulator unavailable"
+        }
+        return "Starting DenPod…"
+    }
+
+    /// Load the window's staged library once per appearance, so opening the
+    /// simulator from the main window shows the person's own tracks without
+    /// another click. When nothing is staged the controller keeps the demo
+    /// library and says so in its note; the toast only appears when the
+    /// staged library actually replaced it.
+    private func autoLoadStagedLibraryIfNeeded() {
+        guard !didAutoLoadStagedLibrary,
+              controller.isRunning,
+              let action = onLoadStagedLibrary
+        else { return }
+        didAutoLoadStagedLibrary = true
+        Task { @MainActor in
+            _ = await action()
+            if controller.mountedVolumeLabel == "Staged Library" {
+                showToast(controller.lastActionNote ?? "Staged library loaded.")
+            }
         }
     }
 

@@ -267,6 +267,83 @@ final class DeviceSettingsTests: XCTestCase {
                        .medium)
     }
 
+    // MARK: - playback speed (settings.bin byte 36) and the volume-limit byte
+
+    func testPlaybackSpeedRoundTripsEveryLevelThroughBinaryAndJSON() throws {
+        let cases = DeviceSettings.DevicePlaybackSpeed.allCases
+        XCTAssertEqual(cases.map(\.rawValue), [0, 1, 2, 3, 4])
+        // The firmware settings row's own labels, den_ui_settings_speed.
+        XCTAssertEqual(cases.map(\.displayName), ["1.0x", "0.85x", "1.15x", "1.25x", "1.5x"])
+        XCTAssertEqual(cases.map(\.rate), [1.0, 0.85, 1.15, 1.25, 1.5])
+        XCTAssertEqual(DeviceSettings().playbackSpeed, .normal)
+
+        for speed in cases {
+            let settings = DeviceSettings(playbackSpeed: speed)
+            let bytes = settings.encodeBinary()
+            XCTAssertEqual(bytes.count, 64)
+            XCTAssertEqual(bytes[DeviceSettings.playbackSpeedByteOffset], speed.rawValue)
+            XCTAssertEqual(try DeviceSettings.decodeBinary(bytes), settings)
+
+            let json = try JSONEncoder().encode(settings)
+            XCTAssertEqual(try JSONDecoder().decode(DeviceSettings.self, from: json), settings)
+            XCTAssertTrue(String(decoding: json, as: UTF8.self).contains("\"playbackSpeed\""))
+        }
+    }
+
+    func testDecodeRejectsAPlaybackSpeedByteOutsideTheFiveLevels() throws {
+        // den_prefs_decode_settings_bin refuses bytes[36] >= 5.
+        for invalid: UInt8 in [5, 6, 255] {
+            var bytes = [UInt8](DeviceSettings().encodeBinary())
+            bytes[DeviceSettings.playbackSpeedByteOffset] = invalid
+            let crc = RecordCRC32C.checksum(bytes[0..<60], seed: 0)
+            RecordBytes.put(crc, into: &bytes, at: 60)
+
+            XCTAssertThrowsError(try DeviceSettings.decodeBinary(Data(bytes))) { error in
+                XCTAssertEqual(error as? DeviceSettings.CodecError,
+                               .invalidField("playbackSpeed"))
+            }
+        }
+    }
+
+    func testDecodeRejectsAVolumeLimitByteAboveOneLikeTheFirmware() throws {
+        // den_prefs_decode_settings_bin refuses bytes[12] > 1: the wire
+        // format carries the legacy Off/On flag even though the device's own
+        // settings row cycles six levels from its state log. The companion
+        // refuses the same bytes rather than writing a level the firmware
+        // would reject whole-blob.
+        for invalid: UInt8 in [2, 5, 255] {
+            var bytes = [UInt8](DeviceSettings().encodeBinary())
+            bytes[DeviceSettings.volumeLimitByteOffset] = invalid
+            let crc = RecordCRC32C.checksum(bytes[0..<60], seed: 0)
+            RecordBytes.put(crc, into: &bytes, at: 60)
+
+            XCTAssertThrowsError(try DeviceSettings.decodeBinary(Data(bytes))) { error in
+                XCTAssertEqual(error as? DeviceSettings.CodecError,
+                               .invalidField("volumeLimit"))
+            }
+        }
+        // 0 and 1 remain the accepted domain.
+        for valid: UInt8 in [0, 1] {
+            var bytes = [UInt8](DeviceSettings().encodeBinary())
+            bytes[DeviceSettings.volumeLimitByteOffset] = valid
+            let crc = RecordCRC32C.checksum(bytes[0..<60], seed: 0)
+            RecordBytes.put(crc, into: &bytes, at: 60)
+            XCTAssertEqual(try DeviceSettings.decodeBinary(Data(bytes)).volumeLimit,
+                           valid == 1)
+        }
+    }
+
+    func testJSONWithoutPlaybackSpeedDefaultsToNormal() throws {
+        let encoded = try JSONEncoder().encode(
+            DeviceSettings(playbackSpeed: .fastest))
+        var object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        object.removeValue(forKey: "playbackSpeed")
+        let data = try JSONSerialization.data(withJSONObject: object)
+        XCTAssertEqual(try JSONDecoder().decode(DeviceSettings.self, from: data)
+            .playbackSpeed, .normal)
+    }
+
     func testDecodeRejectsCorruptedCRC() throws {
         var bytes = [UInt8](DeviceSettings().encodeBinary())
         bytes[14] ^= 0x01
@@ -426,7 +503,8 @@ final class DeviceSettingsTests: XCTestCase {
             eqCustomDB: [-12, -5, 3, 7, 12],
             updatedUnixSeconds: 1_735_689_600,
             sleepTimerMinutes: 45,
-            batteryIconVisibility: .always
+            batteryIconVisibility: .always,
+            playbackSpeed: .fast
         )
 
         let binURL = workDir.appendingPathComponent("settings.bin")
@@ -470,7 +548,7 @@ final class DeviceSettingsTests: XCTestCase {
             if (fread(buf, 1, 64, f) != 64) { fclose(f); return 4; }
             fclose(f);
             if (den_prefs_decode_settings_bin(buf, 64, &out) != DEN_OK) return 5;
-            printf("%u|%u|%u|%u|%u|%u|%u|%u|%u|%u|%u|%d,%d,%d,%d,%d|%llu|%u|%u\\n",
+            printf("%u|%u|%u|%u|%u|%u|%u|%u|%u|%u|%u|%d,%d,%d,%d,%d|%llu|%u|%u|%u\\n",
                    (unsigned)out.accent,
                    (unsigned)out.backlight_index,
                    (unsigned)out.shuffle,
@@ -489,7 +567,8 @@ final class DeviceSettingsTests: XCTestCase {
                    (int)out.eq_custom_db[4],
                    (unsigned long long)out.updated_unix_s,
                    (unsigned)out.sleep_timer_minutes,
-                   (unsigned)out.battery_always_visible);
+                   (unsigned)out.battery_always_visible,
+                   (unsigned)out.playback_speed);
             return 0;
         }
         """
@@ -535,6 +614,6 @@ final class DeviceSettingsTests: XCTestCase {
         run.waitUntilExit()
 
         XCTAssertEqual(run.terminationStatus, 0, "driver failed: \(runOut)")
-        XCTAssertEqual(runOut, "2|3|1|2|1|5|142|1|1|2|1|-12,-5,3,7,12|1735689600|40|1")
+        XCTAssertEqual(runOut, "2|3|1|2|1|5|142|1|1|2|1|-12,-5,3,7,12|1735689600|40|1|3")
     }
 }
