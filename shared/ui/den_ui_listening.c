@@ -5,14 +5,16 @@
 #include "den_ui_games.h"
 
 enum { LISTEN_BLIND, LISTEN_PREMIERE, LISTEN_DURATION, LISTEN_PIN,
-       LISTEN_ROOMS, LISTEN_MOOD, LISTEN_COUNT };
+       LISTEN_ROOMS, LISTEN_MOOD, LISTEN_OTG, LISTEN_COUNT };
 
 static const char *const labels[LISTEN_COUNT] = {
     "Blind Listening", "Album Premiere", "One Perfect Hour",
-    "Pin current position", "Listening Rooms", "Mood Compass"
+    "Pin current position", "Listening Rooms", "Mood Compass", "On-the-Go"
 };
 static const char *const rooms[] = { "Default", "Late Night", "On the Road" };
 enum { ROOM_COUNT = sizeof rooms / sizeof rooms[0] };
+static const char *const otg_labels[] = { "Add current track", "Play playlist", "Clear playlist" };
+enum { OTG_COUNT = sizeof otg_labels / sizeof otg_labels[0] };
 
 /* Clockwise from Energetic. Names and the model's target share the same row. */
 static const den_ui_listening_mood moods[DEN_UI_MOOD_DIRECTIONS] = {
@@ -66,6 +68,10 @@ int den_ui_listening_move(den_ui_listening *state, int32_t delta)
         cursor = &state->mood_selected;
         next = (uint8_t)((*cursor + (uint32_t)delta) & (DEN_UI_MOOD_DIRECTIONS - 1u));
         break;
+    case DEN_UI_LISTENING_OTG:
+        cursor = &state->otg_selected;
+        next = (uint8_t)clamp(*cursor + delta, 0, OTG_COUNT - 1);
+        break;
     default:
         return 0;
     }
@@ -93,6 +99,10 @@ void den_ui_listening_center(den_ui_listening *state, den_ui_now_playing *np)
     case DEN_UI_LISTENING_TIME: state->action = DEN_UI_LISTENING_DURATION; return;
     case DEN_UI_LISTENING_ROOMS: state->action = DEN_UI_LISTENING_ROOM; return;
     case DEN_UI_LISTENING_COMPASS: state->action = DEN_UI_LISTENING_MOOD; return;
+    case DEN_UI_LISTENING_OTG:
+        state->action = (den_ui_listening_action)(DEN_UI_LISTENING_OTG_ADD +
+                                                  state->otg_selected);
+        return;
     case DEN_UI_LISTENING_MENU: break;
     }
 
@@ -109,6 +119,10 @@ void den_ui_listening_center(den_ui_listening *state, den_ui_now_playing *np)
         state->page = DEN_UI_LISTENING_ROOMS;
         break;
     case LISTEN_MOOD: state->page = DEN_UI_LISTENING_COMPASS; break;
+    case LISTEN_OTG:
+        state->otg_selected = 0u;
+        state->page = DEN_UI_LISTENING_OTG;
+        break;
     default: break;
     }
 }
@@ -147,6 +161,8 @@ static listening_list current_list(const den_ui_listening *state)
         return (listening_list){ labels[LISTEN_ROOMS], state->room_selected, ROOM_COUNT, 58, 31 };
     case DEN_UI_LISTENING_COMPASS:
         return (listening_list){ labels[LISTEN_MOOD], state->mood_selected, DEN_UI_MOOD_DIRECTIONS, 49, 22 };
+    case DEN_UI_LISTENING_OTG:
+        return (listening_list){ labels[LISTEN_OTG], state->otg_selected, OTG_COUNT, 58, 31 };
     default:
         return (listening_list){ "Listening", state->selected, LISTEN_COUNT, 58, 28 };
     }
@@ -190,8 +206,15 @@ static void draw_list(den_ui_frame *frame, const den_ui_listening *state,
         {
             label = moods[i].label;
         }
+        else if (state->page == DEN_UI_LISTENING_OTG)
+        {
+            label = otg_labels[i];
+        }
         else
         {
+            /* The footer shares the last baseline on the Listening menu. */
+            if (i == LISTEN_OTG && state->status != NULL)
+                break;
             label = labels[i];
             if (i == LISTEN_BLIND)
                 value = blind ? "On" : "Off";

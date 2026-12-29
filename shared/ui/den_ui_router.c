@@ -170,7 +170,7 @@ void den_ui_router_init(den_ui_router *router)
     router->similar_play_pending = 0u;
     router->similar_play_index = 0u;
     den_ui_listening_init(&router->listening);
-    for (i = 0u; i < 5u; i++)
+    for (i = 0u; i < 12u; i++)
     {
         uint32_t j;
         for (j = 0u; j < 3u; j++)
@@ -207,6 +207,13 @@ void den_ui_router_init(den_ui_router *router)
     den_ui_root_init(&router->root);
     den_ui_game2048_init(&router->game2048, 0x9E3779B9u);
     den_ui_sudoku_init(&router->sudoku, 0u);
+    den_ui_solitaire_init(&router->solitaire, 0x9E3779B9u);
+    den_ui_minesweeper_init(&router->minesweeper, 0x9E3779B9u);
+    den_ui_othello_init(&router->othello, 0x9E3779B9u);
+    den_ui_snake_init(&router->snake, 0x9E3779B9u);
+    den_ui_connect4_init(&router->connect4, 0x9E3779B9u);
+    den_ui_tetris_init(&router->tetris, 0x9E3779B9u);
+    den_ui_memory_init(&router->memory, 0x9E3779B9u);
     router->game_options = 0u;
     router->confirm_restart = 0u;
     den_ui_games_init(&router->games);
@@ -216,6 +223,13 @@ void den_ui_router_init(den_ui_router *router)
     den_ui_music_reset(&router->quiz[1], 1, 1);
     router->games.values[DEN_UI_GAME_2048] = router->game2048.best_text;
     router->games.values[DEN_UI_GAME_SUDOKU] = router->sudoku.value_text;
+    router->games.values[DEN_UI_GAME_SOLITAIRE] = router->solitaire.status_text;
+    router->games.values[DEN_UI_GAME_MINESWEEPER] = router->minesweeper.status_text;
+    router->games.values[DEN_UI_GAME_OTHELLO] = router->othello.status_text;
+    router->games.values[DEN_UI_GAME_SNAKE] = router->snake.status_text;
+    router->games.values[DEN_UI_GAME_CONNECT4] = router->connect4.status_text;
+    router->games.values[DEN_UI_GAME_TETRIS] = router->tetris.status_text;
+    router->games.values[DEN_UI_GAME_MEMORY] = router->memory.status_text;
     den_ui_equalizer_init(&router->equalizer);
     den_ui_now_playing_init(&router->now_playing);
     den_ui_charging_init(&router->charging);
@@ -335,6 +349,11 @@ int den_ui_router_input(den_ui_router *router, den_ui_input_event event)
             && router->active != DEN_UI_SCREEN_GAME2048
             && router->active != DEN_UI_SCREEN_CHESS)
         {
+            if (router->active == DEN_UI_SCREEN_SOLITAIRE
+                && den_ui_solitaire_cancel_hold(&router->solitaire) != 0u)
+            {
+                return 1;
+            }
             return den_ui_router_menu(router);
         }
         return den_ui_game_event(router, event);

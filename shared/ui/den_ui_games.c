@@ -12,7 +12,9 @@
 
 static const char *const game_labels[DEN_UI_GAMES_COUNT] = {
     "2048",
-    "Sudoku", "Needle Drop", "Chess", "Music Timeline"
+    "Sudoku", "Needle Drop", "Chess", "Music Timeline",
+    "Solitaire", "Minesweeper", "Othello",
+    "Snake", "Connect Four", "Tetris", "Cover Memory"
 };
 
 void den_ui_game_rng_seed(den_ui_game_rng *rng, uint32_t seed)
@@ -167,7 +169,7 @@ den_ui_game_id den_ui_games_selected(const den_ui_games *games)
 {
     if ((games == NULL) || (games->selected >= DEN_UI_GAMES_COUNT))
     {
-        return DEN_UI_GAME_TIMELINE;
+        return DEN_UI_GAME_MEMORY;
     }
     return (den_ui_game_id)games->selected;
 }
@@ -200,14 +202,19 @@ den_err den_ui_games_draw(den_ui_frame *frame, const den_ui_games *games)
 
     den_ui_albums_draw_header(frame, "Extra's", "Games & music", DEN_UI_ROOM_QUIET);
 
-    first = (games->selected >= 7u) ? 1u : 0u;
+    first = (games->selected >= 7u) ? (uint32_t)(games->selected - 6u) : 0u;
+    if (first + 7u > DEN_UI_EXTRAS_ROWS)
+    {
+        first = DEN_UI_EXTRAS_ROWS - 7u;
+    }
     (void)den_ui_hairline(frame, 12, (uint16_t)(168u - first * GAMES_ROW_STEP), 296);
-    for (i = first; i < first + 7u; i++)
+    for (i = first; i < first + 7u && i < DEN_UI_EXTRAS_ROWS; i++)
     {
         uint16_t row_y = (uint16_t)(GAMES_ROW_Y0 + ((i - first) * GAMES_ROW_STEP) + (i>=5u ? 8u : 0u));
         row_y = (uint16_t)(row_y+den_ui_row_offset(&frame->motion)+den_ui_arrival_y(&frame->motion,i));
         uint16_t baseline = (uint16_t)(row_y + 18u);
         uint8_t is_selected = (games->selected == (uint8_t)i);
+        const char *label;
 
         if (is_selected != 0u)
         {
@@ -219,11 +226,21 @@ den_err den_ui_games_draw(den_ui_frame *frame, const den_ui_games *games)
             bar.h = 18u;
             (void)den_ui_fill(frame, bar, DEN_UI_ACCENT);
         }
+        if (i < DEN_UI_GAMES_COUNT)
+        {
+            label = game_labels[i];
+        }
+        else
+        {
+            static const char *const extra_labels[] = {
+                "Sonic DNA", "Musical Journey", "Listening"
+            };
+            label = extra_labels[i - DEN_UI_GAMES_COUNT];
+        }
         (void)den_ui_type_draw(frame, DEN_UI_NAME, GAMES_MARGIN,
-                               (int16_t)baseline, i<5u ? game_labels[i] : i==5u ?
-                                   "Sonic DNA" : i==6u ? "Musical Journey" : "Listening",
+                               (int16_t)baseline, label,
                                is_selected ? DEN_UI_ACCENT : DEN_UI_INK);
-        if (i<5u && games->values[i] != NULL)
+        if (i < DEN_UI_GAMES_COUNT && games->values[i] != NULL)
         {
             uint32_t vw = den_ui_type_width(DEN_UI_META, games->values[i]);
             uint16_t vx = (vw < (uint32_t)(DEN_FB_W - GAMES_MARGIN))

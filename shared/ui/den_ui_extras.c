@@ -100,12 +100,12 @@ int den_ui_extras_center(den_ui_router *router)
     {
         return 0;
     }
-    if (router->games.selected >= 5u)
+    if (router->games.selected >= DEN_UI_GAMES_COUNT)
     {
         static const den_ui_extras_page destinations[] = {
             DEN_UI_EXTRAS_PROFILE, DEN_UI_EXTRAS_JOURNEY, DEN_UI_EXTRAS_LISTENING
         };
-        router->extras_page = destinations[router->games.selected - 5u];
+        router->extras_page = destinations[router->games.selected - DEN_UI_GAMES_COUNT];
         router->similar_open = 0u;
         (void)den_ui_listening_back(&router->listening);
         return 1;
@@ -147,6 +147,9 @@ unsigned den_ui_extras_pane(const den_ui_router *router)
 {
     if (router->extras_page == DEN_UI_EXTRAS_LISTENING)
     {
+        /* Similar Tracks already owns the pane immediately after Compass. */
+        if (router->listening.page == DEN_UI_LISTENING_OTG)
+            return DEN_UI_EXTRAS_LISTENING + (unsigned)DEN_UI_LISTENING_OTG + 1u;
         return DEN_UI_EXTRAS_LISTENING + (unsigned)router->listening.page;
     }
     if ((router->extras_page == DEN_UI_EXTRAS_PROFILE)

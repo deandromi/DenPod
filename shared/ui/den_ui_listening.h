@@ -11,7 +11,10 @@ typedef enum den_ui_listening_action
     DEN_UI_LISTENING_DURATION,
     DEN_UI_LISTENING_PIN,
     DEN_UI_LISTENING_ROOM,
-    DEN_UI_LISTENING_MOOD
+    DEN_UI_LISTENING_MOOD,
+    DEN_UI_LISTENING_OTG_ADD,
+    DEN_UI_LISTENING_OTG_PLAY,
+    DEN_UI_LISTENING_OTG_CLEAR
 } den_ui_listening_action;
 
 #define DEN_UI_MOOD_DIRECTIONS 8u
@@ -21,7 +24,8 @@ typedef enum den_ui_listening_page
     DEN_UI_LISTENING_MENU,
     DEN_UI_LISTENING_TIME,
     DEN_UI_LISTENING_ROOMS,
-    DEN_UI_LISTENING_COMPASS
+    DEN_UI_LISTENING_COMPASS,
+    DEN_UI_LISTENING_OTG
 } den_ui_listening_page;
 
 typedef struct den_ui_listening
@@ -33,6 +37,7 @@ typedef struct den_ui_listening
     uint8_t room_selected;
     uint8_t room_active;
     uint8_t mood_selected;
+    uint8_t otg_selected;
     const char *status;
 } den_ui_listening;
 

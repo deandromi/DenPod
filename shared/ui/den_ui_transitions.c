@@ -546,6 +546,20 @@ static den_err den_ui_transitions_draw_screen(den_ui_frame *frame,
         return den_ui_game2048_draw(frame, &router->game2048);
     case DEN_UI_SCREEN_SUDOKU:
         return den_ui_sudoku_draw(frame, &router->sudoku);
+    case DEN_UI_SCREEN_SOLITAIRE:
+        return den_ui_solitaire_draw(frame, &router->solitaire);
+    case DEN_UI_SCREEN_MINESWEEPER:
+        return den_ui_minesweeper_draw(frame, &router->minesweeper);
+    case DEN_UI_SCREEN_OTHELLO:
+        return den_ui_othello_draw(frame, &router->othello);
+    case DEN_UI_SCREEN_SNAKE:
+        return den_ui_snake_draw(frame, &router->snake);
+    case DEN_UI_SCREEN_CONNECT4:
+        return den_ui_connect4_draw(frame, &router->connect4);
+    case DEN_UI_SCREEN_TETRIS:
+        return den_ui_tetris_draw(frame, &router->tetris);
+    case DEN_UI_SCREEN_MEMORY:
+        return den_ui_memory_draw(frame, &router->memory);
     case DEN_UI_SCREEN_COUNT:
     default:
         return DEN_ERR_STATE;
@@ -591,7 +605,7 @@ den_err den_ui_router_draw(den_ui_frame *frame, const den_ui_router *router)
                 den_ui_fade(frame, tile, den_ui_ease(212u - t, 150u));
             }
         }
-        else if (t < 156u)
+        else if (t < 156u && slot < 7u)
         {
             int side = den_ui_between(48, 92, t);
             int x = 160 - side / 2;

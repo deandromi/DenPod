@@ -30,6 +30,12 @@ typedef struct den_ui_router_setting_descriptor
 
 static const char *const den_ui_settings_album_view[] = { "Covers", "List" };
 static const char *const den_ui_settings_on_off[] = { "Off", "On" };
+static const char *const den_ui_settings_volume_limits[] = {
+    "Off", "On", "60%", "70%", "85%", "90%"
+};
+static const char *const den_ui_settings_speed[] = {
+    "1.0x", "0.85x", "1.15x", "1.25x", "1.5x"
+};
 static const char *const den_ui_settings_backlight[] = {
     "5 s", "15 s", "30 s", "60 s", "Always on"
 };
@@ -57,7 +63,7 @@ static den_err den_ui_settings_write_replaygain(den_ui_router *router,
 /* One descriptor owns the row's label, initial value, option cycle, unknown
  * value policy, grouped switch bit, motion classification and typed writer. */
 static const den_ui_router_setting_descriptor
-    den_ui_settings_descriptors[DEN_UI_ROUTER_ROWS] = {
+    den_ui_settings_descriptors[] = {
     { "Album view", den_ui_settings_album_view, DEN_UI_ROUTER_SETTING_OPTIONS,
       2u, 0u, 0u, 0u, 0u, 0u, den_ui_router_set_album_view_list },
     { "Format & bitrate", den_ui_settings_on_off, DEN_UI_ROUTER_SETTING_OPTIONS,
@@ -68,8 +74,9 @@ static const den_ui_router_setting_descriptor
       2u, 0u, 0u, 1u, 1u, 0u, den_ui_router_set_shuffle },
     { "Backlight timeout", den_ui_settings_backlight, DEN_UI_ROUTER_SETTING_OPTIONS,
       5u, 1u, 1u, 1u, 0u, 0u, den_ui_router_set_backlight_index },
-    { "Volume limit", den_ui_settings_on_off, DEN_UI_ROUTER_SETTING_OPTIONS,
-      2u, 0u, 0u, 0u, 1u, 0u, den_ui_router_set_volume_limit },
+    { "Volume limit", den_ui_settings_volume_limits, DEN_UI_ROUTER_SETTING_OPTIONS,
+      DEN_UI_ROUTER_VOLUME_LIMIT_LEVELS, 0u, 0u, 0u, 0u, 0u,
+      den_ui_router_set_volume_limit_level },
     { "About", NULL, DEN_UI_ROUTER_SETTING_NOOP,
       0u, 0u, 0u, 0u, 0u, 0u, NULL },
     { "Accent colour", NULL, DEN_UI_ROUTER_SETTING_ACCENT,
@@ -85,12 +92,15 @@ static const den_ui_router_setting_descriptor
     { "Now Playing", den_ui_settings_layouts, DEN_UI_ROUTER_SETTING_PLAYER_LAYOUT,
       2u, 0u, 0u, 0u, 0u, 0u, NULL },
     { "Progress bar", den_ui_settings_styles, DEN_UI_ROUTER_SETTING_PROGRESS,
-      3u, 0u, 0u, 0u, 0u, 0u, NULL }
+      3u, 0u, 0u, 0u, 0u, 0u, NULL },
+    { "Playback speed", den_ui_settings_speed, DEN_UI_ROUTER_SETTING_OPTIONS,
+      DEN_UI_ROUTER_PLAYBACK_SPEED_LEVELS, 0u, 0u, 0u, 0u, 0u,
+      den_ui_router_set_playback_speed }
 };
 
 typedef char den_ui_settings_rows_are_counted[
     (sizeof(den_ui_settings_descriptors) / sizeof(den_ui_settings_descriptors[0])
-     == DEN_UI_ROUTER_ROWS) ? 1 : -1];
+     == DEN_UI_ROUTER_ROWS + 1u) ? 1 : -1];
 typedef char den_ui_settings_backlight_is_counted[
     (sizeof(den_ui_settings_backlight_ms) / sizeof(den_ui_settings_backlight_ms[0])
      == DEN_UI_ROUTER_BACKLIGHT_OPTIONS) ? 1 : -1];
@@ -103,9 +113,9 @@ static const den_ui_setting_row den_ui_settings_sections[] = {
     { "Audio", "5", 0u }, { "Customisation", "5", 0u },
     { "System information", "3", 0u }, { "Other Settings", "3", 0u }
 };
-static const uint8_t den_ui_settings_group_size[] = { 4u, 5u, 5u, 3u, 3u };
-static const uint8_t den_ui_settings_groups[][5] = {
-    { 2u, 5u, 9u, 3u, 8u },
+static const uint8_t den_ui_settings_group_size[] = { 4u, 6u, 5u, 3u, 3u };
+static const uint8_t den_ui_settings_groups[][6] = {
+    { 2u, 5u, 9u, 3u, 8u, DEN_UI_ROUTER_ROW_PLAYBACK_SPEED },
     { 0u, 1u, 7u, 12u, 13u },
     { 6u, 6u, 6u, 0u, 0u },
     { 4u, 10u, 11u, 0u, 0u }
@@ -239,7 +249,7 @@ void den_ui_router_settings_init(den_ui_router *router)
 {
     uint32_t i;
 
-    for (i = 0u; i < DEN_UI_ROUTER_ROWS; i++)
+    for (i = 0u; i <= DEN_UI_ROUTER_ROW_PLAYBACK_SPEED; i++)
     {
         const den_ui_router_setting_descriptor *descriptor =
             &den_ui_settings_descriptors[i];
@@ -258,6 +268,7 @@ void den_ui_router_settings_init(den_ui_router *router)
     den_ui_settings_init(&router->settings, router->setting_rows,
                          DEN_UI_ROUTER_ROWS);
     router->settings.count_text = "14 items";
+    router->playback_speed = 0u;
     router->category = router->category_row = 0u;
 }
 
@@ -311,7 +322,7 @@ den_err den_ui_router_settings_draw(den_ui_frame *frame,
                                     const den_ui_router *router)
 {
     den_ui_settings view = router->settings;
-    den_ui_setting_row rows[5];
+    den_ui_setting_row rows[6];
     unsigned i;
     unsigned group = router->category;
 
@@ -343,7 +354,15 @@ den_err den_ui_router_settings_draw(den_ui_frame *frame,
         {
             unsigned key = den_ui_settings_groups[group - 1u][i];
             rows[i] = router->setting_rows[key];
-            if (den_ui_settings_descriptors[key].boolean != 0u)
+            /* The flat row still spells level 1 "On" for its legacy API. */
+            if (key == DEN_UI_ROUTER_ROW_VOLUME_LIMIT &&
+                den_ui_router_volume_limit_level(router) == 1u)
+            {
+                rows[i].value = "80%";
+            }
+            if (den_ui_settings_descriptors[key].boolean != 0u ||
+                (key == DEN_UI_ROUTER_ROW_VOLUME_LIMIT &&
+                 den_ui_router_volume_limit_level(router) == 0u))
             {
                 view.switches |= (uint8_t)(1u << i);
             }
@@ -454,22 +473,46 @@ den_err den_ui_router_set_repeat(den_ui_router *router,
 
 uint8_t den_ui_router_volume_limit(const den_ui_router *router)
 {
-    if (router == NULL)
-    {
-        return 0u;
-    }
-    return (den_ui_settings_option_or_default(
-                router, DEN_UI_ROUTER_ROW_VOLUME_LIMIT) == 1u) ? 1u : 0u;
+    return (uint8_t)(den_ui_router_volume_limit_level(router) != 0u);
 }
 
 den_err den_ui_router_set_volume_limit(den_ui_router *router, uint8_t enabled)
 {
-    if ((router == NULL) || (enabled > 1u))
+    if (enabled > 1u)
+        return DEN_ERR_ARGUMENT;
+    return den_ui_router_set_volume_limit_level(router, enabled);
+}
+
+uint8_t den_ui_router_volume_limit_level(const den_ui_router *router)
+{
+    return router == NULL ? 0u : den_ui_settings_option_or_default(
+        router, DEN_UI_ROUTER_ROW_VOLUME_LIMIT);
+}
+
+den_err den_ui_router_set_volume_limit_level(den_ui_router *router,
+                                             uint8_t level)
+{
+    if ((router == NULL) || (level >= DEN_UI_ROUTER_VOLUME_LIMIT_LEVELS))
     {
         return DEN_ERR_ARGUMENT;
     }
     router->setting_rows[DEN_UI_ROUTER_ROW_VOLUME_LIMIT].value =
-        den_ui_settings_on_off[enabled];
+        den_ui_settings_volume_limits[level];
+    return DEN_OK;
+}
+
+uint8_t den_ui_router_playback_speed(const den_ui_router *router)
+{
+    return router == NULL ? 0u : router->playback_speed;
+}
+
+den_err den_ui_router_set_playback_speed(den_ui_router *router, uint8_t speed)
+{
+    if ((router == NULL) || (speed >= DEN_UI_ROUTER_PLAYBACK_SPEED_LEVELS))
+        return DEN_ERR_ARGUMENT;
+    router->playback_speed = speed;
+    router->setting_rows[DEN_UI_ROUTER_ROW_PLAYBACK_SPEED].value =
+        den_ui_settings_speed[speed];
     return DEN_OK;
 }
 

@@ -50,23 +50,30 @@
 #include "den_ui_audiobook_detail.h"
 #include "den_ui_audiobooks.h"
 #include "den_ui_charging.h"
+#include "den_ui_connect4.h"
 #include "den_ui_equalizer.h"
 #include "den_ui_error.h"
 #include "den_ui_frame.h"
 #include "den_ui_game2048.h"
+#include "den_ui_memory.h"
+#include "den_ui_minesweeper.h"
 #include "den_ui_music_game.h"
 #include "den_ui_chess.h"
 #include "den_ui_games.h"
 #include "den_ui_now_playing.h"
 #include "den_ui_listening.h"
+#include "den_ui_othello.h"
 #include "den_ui_playlist_detail.h"
 #include "den_ui_playlists.h"
 #include "den_ui_podcast_detail.h"
 #include "den_ui_podcasts.h"
 #include "den_ui_root.h"
 #include "den_ui_settings.h"
+#include "den_ui_snake.h"
+#include "den_ui_solitaire.h"
 #include "den_ui_sudoku.h"
 #include "den_ui_sync.h"
+#include "den_ui_tetris.h"
 
 /* §4.2: root plus three levels, and never a fifth. */
 #define DEN_UI_ROUTER_DEPTH 4u
@@ -99,6 +106,9 @@ typedef struct den_ui_similar_item
 #define DEN_UI_ROUTER_ROW_REPLAYGAIN 9u
 #define DEN_UI_ROUTER_ROW_BRIGHTNESS 10u
 #define DEN_UI_ROUTER_ROW_BATTERY_ICON 11u
+#define DEN_UI_ROUTER_ROW_PLAYBACK_SPEED 14u
+#define DEN_UI_ROUTER_VOLUME_LIMIT_LEVELS 6u
+#define DEN_UI_ROUTER_PLAYBACK_SPEED_LEVELS 5u
 
 typedef enum den_ui_rg_mode
 {
@@ -142,6 +152,13 @@ typedef enum den_ui_screen
     DEN_UI_SCREEN_NEEDLE,
     DEN_UI_SCREEN_CHESS,
     DEN_UI_SCREEN_TIMELINE,
+    DEN_UI_SCREEN_SOLITAIRE,
+    DEN_UI_SCREEN_MINESWEEPER,
+    DEN_UI_SCREEN_OTHELLO,
+    DEN_UI_SCREEN_SNAKE,
+    DEN_UI_SCREEN_CONNECT4,
+    DEN_UI_SCREEN_TETRIS,
+    DEN_UI_SCREEN_MEMORY,
     DEN_UI_SCREEN_COUNT
 } den_ui_screen;
 
@@ -200,12 +217,13 @@ typedef struct den_ui_router
     den_ui_palette palette;               /* accent applied; draw installs it */
 
     uint8_t category, category_row, history_open, history_index;
+    uint8_t playback_speed;
     den_ui_extras_page extras_page;
     /* Five most recent archived rounds per game, little-endian scores. */
-    uint8_t rounds[5][5][6];
+    uint8_t rounds[12][5][6];
     /* Three recent actions per archived game, oldest first. Zero means
      * unavailable, including for scores saved before replays existed. */
-    uint8_t replay[5][5][3][3], recent[5][3][3];
+    uint8_t replay[12][5][3][3], recent[12][3][3];
     uint8_t rounds_dirty;
     char journey[5][64];
     uint8_t journey_count;
@@ -219,7 +237,7 @@ typedef struct den_ui_router
     den_ui_listening listening;
     den_ui_root root;                     /* owned screens and root state */
     den_ui_settings settings;
-    den_ui_setting_row setting_rows[DEN_UI_ROUTER_ROWS];
+    den_ui_setting_row setting_rows[DEN_UI_ROUTER_ROWS + 1u];
     char about_value[DEN_UI_ROUTER_ABOUT_MAX]; /* §4.7 row 7's own text */
     den_ui_equalizer equalizer;
     den_ui_now_playing now_playing;
@@ -233,6 +251,13 @@ typedef struct den_ui_router
     den_ui_music_game quiz[2];
     den_ui_game2048 game2048;
     den_ui_sudoku sudoku;
+    den_ui_solitaire solitaire;
+    den_ui_minesweeper minesweeper;
+    den_ui_othello othello;
+    den_ui_snake snake;
+    den_ui_connect4 connect4;
+    den_ui_tetris tetris;
+    den_ui_memory memory;
 
     uint8_t eq_custom_active;
     uint8_t safe_mode;
@@ -292,6 +317,13 @@ den_err den_ui_router_set_repeat(den_ui_router *router,
  * DEN_ERR_ARGUMENT. */
 uint8_t den_ui_router_volume_limit(const den_ui_router *router);
 den_err den_ui_router_set_volume_limit(den_ui_router *router, uint8_t enabled);
+
+/* The grouped Audio selector uses the persisted level codes. */
+uint8_t den_ui_router_volume_limit_level(const den_ui_router *router);
+den_err den_ui_router_set_volume_limit_level(den_ui_router *router,
+                                             uint8_t level);
+uint8_t den_ui_router_playback_speed(const den_ui_router *router);
+den_err den_ui_router_set_playback_speed(den_ui_router *router, uint8_t speed);
 
 /* §4.4's equalizer preset, as an index into the seven names the companion's
  * menu offers: "Off", "Flat", "Warm", "Rock", "Jazz", "Classical", "Vocal".

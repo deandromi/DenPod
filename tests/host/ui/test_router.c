@@ -1779,7 +1779,7 @@ static int test_sonic_dna_similar_navigation(void)
 
     den_ui_router_set_similar(&r, items, 5u);
     CHECK_EQ(den_ui_router_show(&r, DEN_UI_SCREEN_GAMES), DEN_OK);
-    r.games.selected = 5u; /* Sonic DNA */
+    r.games.selected = DEN_UI_GAMES_COUNT; /* Sonic DNA */
     CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(r.extras_page, 1u);
     CHECK_EQ(r.similar_open, 0u);
@@ -1833,7 +1833,7 @@ static int test_listening_actions_from_extras(void)
     CHECK_EQ(den_ui_router_show(&r, DEN_UI_SCREEN_GAMES), DEN_OK);
     for (uint32_t i = 1u; i < DEN_UI_EXTRAS_ROWS; ++i)
         CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_WHEEL_CW), DEN_OK);
-    CHECK_EQ(r.games.selected, 7u);
+    CHECK_EQ(r.games.selected, DEN_UI_EXTRAS_ROWS - 1u);
     CHECK_EQ(den_ui_router_draw(&frame, &r), DEN_OK);
     CHECK_EQ(den_ui_router_handle_event(&r, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(den_ui_router_draw(&frame, &r), DEN_OK);

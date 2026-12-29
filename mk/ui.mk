@@ -74,9 +74,13 @@ UI_SRC   := $(UI_DIR)/den_ui_frame.c $(UI_DIR)/den_ui_battery.c \
             $(UI_DIR)/den_ui_sync.c $(UI_DIR)/den_ui_error.c \
             $(UI_DIR)/den_ui_games.c $(UI_DIR)/den_ui_game2048.c \
             $(UI_DIR)/den_ui_sudoku.c $(UI_DIR)/den_ui_chess.c $(UI_DIR)/den_ui_music_game.c \
+            $(UI_DIR)/den_ui_solitaire.c $(UI_DIR)/den_ui_minesweeper.c $(UI_DIR)/den_ui_othello.c \
+            $(UI_DIR)/den_ui_snake.c $(UI_DIR)/den_ui_connect4.c \
+            $(UI_DIR)/den_ui_tetris.c $(UI_DIR)/den_ui_memory.c \
             $(UI_DIR)/den_ui_router_stack.c $(UI_DIR)/den_ui_router_settings.c \
             $(UI_DIR)/den_ui_router_library.c $(UI_DIR)/den_ui_extras.c \
-            $(UI_DIR)/den_ui_game_rounds.c $(UI_DIR)/den_ui_motion.c \
+            $(UI_DIR)/den_ui_game_rounds.c $(UI_DIR)/den_ui_game_extra.c \
+            $(UI_DIR)/den_ui_motion.c \
             $(UI_DIR)/den_ui_transitions.c $(UI_DIR)/den_ui_router.c
 UI_UNITS := den_ui_frame den_ui_battery den_ui_type den_ui_list den_ui_room \
             den_ui_root den_ui_albums den_ui_album_info den_ui_now_playing den_ui_art den_ui_turntable den_ui_listening \
@@ -87,8 +91,10 @@ UI_UNITS := den_ui_frame den_ui_battery den_ui_type den_ui_list den_ui_room \
             den_ui_settings den_ui_equalizer \
             den_ui_charging den_ui_sync den_ui_error den_ui_games \
             den_ui_game2048 den_ui_sudoku den_ui_chess den_ui_music_game \
+            den_ui_solitaire den_ui_minesweeper den_ui_othello \
+            den_ui_snake den_ui_connect4 den_ui_tetris den_ui_memory \
             den_ui_router_stack den_ui_router_settings den_ui_router_library \
-            den_ui_extras den_ui_game_rounds den_ui_motion den_ui_transitions den_ui_router
+            den_ui_extras den_ui_game_rounds den_ui_game_extra den_ui_motion den_ui_transitions den_ui_router
 UI_HEADS := $(UI_DIR)/den_ui_frame.h $(UI_DIR)/den_ui_battery.h \
             $(UI_DIR)/den_ui_type.h \
             $(UI_DIR)/den_ui_list.h $(UI_DIR)/den_ui_room.h \
@@ -104,9 +110,13 @@ UI_HEADS := $(UI_DIR)/den_ui_frame.h $(UI_DIR)/den_ui_battery.h \
             $(UI_DIR)/den_ui_sync.h $(UI_DIR)/den_ui_error.h \
             $(UI_DIR)/den_ui_games.h $(UI_DIR)/den_ui_game2048.h \
             $(UI_DIR)/den_ui_sudoku.h $(UI_DIR)/den_ui_chess.h $(UI_DIR)/den_ui_music_game.h \
+            $(UI_DIR)/den_ui_solitaire.h $(UI_DIR)/den_ui_minesweeper.h $(UI_DIR)/den_ui_othello.h \
+            $(UI_DIR)/den_ui_snake.h $(UI_DIR)/den_ui_connect4.h \
+            $(UI_DIR)/den_ui_tetris.h $(UI_DIR)/den_ui_memory.h \
             $(UI_DIR)/den_ui_router_stack.h $(UI_DIR)/den_ui_router_settings.h \
             $(UI_DIR)/den_ui_router_library.h $(UI_DIR)/den_ui_extras.h \
-            $(UI_DIR)/den_ui_game_rounds.h $(UI_DIR)/den_ui_motion.h \
+            $(UI_DIR)/den_ui_game_rounds.h $(UI_DIR)/den_ui_game_extra.h \
+            $(UI_DIR)/den_ui_motion.h \
             $(UI_DIR)/den_ui_transitions.h $(UI_DIR)/den_ui_router.h
 
 # The framebuffer and the panel path it flushes through. The suite draws into
@@ -203,7 +213,10 @@ ui-test: $(UI_BUILD)/test_frame $(UI_BUILD)/test_battery \
          $(UI_BUILD)/test_art \
          $(UI_BUILD)/test_playlists $(UI_BUILD)/test_spoken \
          $(UI_BUILD)/test_remaining $(UI_BUILD)/test_router \
-         $(UI_BUILD)/test_ui_stress $(UI_BUILD)/test_games
+         $(UI_BUILD)/test_ui_stress $(UI_BUILD)/test_games \
+         $(UI_BUILD)/test_solitaire $(UI_BUILD)/test_minesweeper $(UI_BUILD)/test_othello \
+         $(UI_BUILD)/test_snake $(UI_BUILD)/test_connect4 \
+         $(UI_BUILD)/test_tetris $(UI_BUILD)/test_memory
 	@set -e; for suite in $(UI_BUILD)/test_frame $(UI_BUILD)/test_battery \
 	  $(UI_BUILD)/test_type \
 	  $(UI_BUILD)/test_list $(UI_BUILD)/test_root \
@@ -212,7 +225,10 @@ ui-test: $(UI_BUILD)/test_frame $(UI_BUILD)/test_battery \
 	  $(UI_BUILD)/test_playlists \
 	  $(UI_BUILD)/test_spoken $(UI_BUILD)/test_remaining \
 	  $(UI_BUILD)/test_router $(UI_BUILD)/test_ui_stress \
-	  $(UI_BUILD)/test_games; do ./$$suite; done
+	  $(UI_BUILD)/test_games $(UI_BUILD)/test_solitaire \
+	  $(UI_BUILD)/test_minesweeper $(UI_BUILD)/test_othello \
+	  $(UI_BUILD)/test_snake $(UI_BUILD)/test_connect4 \
+	  $(UI_BUILD)/test_tetris $(UI_BUILD)/test_memory; do ./$$suite; done
 
 $(UI_BUILD)/test_frame: $(UI_TESTS)/test_frame.c $(UI_DIR)/den_ui_frame.c \
                         $(UI_HOST_SRC) $(UI_HEADS) tests/host/den_test.h
@@ -296,6 +312,48 @@ $(UI_BUILD)/test_games: $(UI_TESTS)/test_games.c $(UI_SRC) \
 $(UI_BUILD)/test_ui_stress: $(UI_TESTS)/test_ui_stress.c $(UI_SRC) \
                             $(UI_HOST_SRC) $(UI_ATLAS) $(UI_HEADS) \
                             tests/host/den_test.h
+	@mkdir -p $(UI_BUILD)
+	$(CC) $(UI_HOST_CFLAGS) $(filter %.c,$^) -o $@
+
+$(UI_BUILD)/test_solitaire: $(UI_TESTS)/test_solitaire.c $(UI_SRC) \
+                        $(UI_HOST_SRC) $(UI_ATLAS) $(UI_HEADS) \
+                        tests/host/den_test.h
+	@mkdir -p $(UI_BUILD)
+	$(CC) $(UI_HOST_CFLAGS) $(filter %.c,$^) -o $@
+
+$(UI_BUILD)/test_minesweeper: $(UI_TESTS)/test_minesweeper.c $(UI_SRC) \
+                        $(UI_HOST_SRC) $(UI_ATLAS) $(UI_HEADS) \
+                        tests/host/den_test.h
+	@mkdir -p $(UI_BUILD)
+	$(CC) $(UI_HOST_CFLAGS) $(filter %.c,$^) -o $@
+
+$(UI_BUILD)/test_othello: $(UI_TESTS)/test_othello.c $(UI_SRC) \
+                        $(UI_HOST_SRC) $(UI_ATLAS) $(UI_HEADS) \
+                        tests/host/den_test.h
+	@mkdir -p $(UI_BUILD)
+	$(CC) $(UI_HOST_CFLAGS) $(filter %.c,$^) -o $@
+
+$(UI_BUILD)/test_snake: $(UI_TESTS)/test_snake.c $(UI_SRC) \
+                        $(UI_HOST_SRC) $(UI_ATLAS) $(UI_HEADS) \
+                        tests/host/den_test.h
+	@mkdir -p $(UI_BUILD)
+	$(CC) $(UI_HOST_CFLAGS) $(filter %.c,$^) -o $@
+
+$(UI_BUILD)/test_connect4: $(UI_TESTS)/test_connect4.c $(UI_SRC) \
+                        $(UI_HOST_SRC) $(UI_ATLAS) $(UI_HEADS) \
+                        tests/host/den_test.h
+	@mkdir -p $(UI_BUILD)
+	$(CC) $(UI_HOST_CFLAGS) $(filter %.c,$^) -o $@
+
+$(UI_BUILD)/test_tetris: $(UI_TESTS)/test_tetris.c $(UI_SRC) \
+                        $(UI_HOST_SRC) $(UI_ATLAS) $(UI_HEADS) \
+                        tests/host/den_test.h
+	@mkdir -p $(UI_BUILD)
+	$(CC) $(UI_HOST_CFLAGS) $(filter %.c,$^) -o $@
+
+$(UI_BUILD)/test_memory: $(UI_TESTS)/test_memory.c $(UI_SRC) \
+                        $(UI_HOST_SRC) $(UI_ATLAS) $(UI_HEADS) \
+                        tests/host/den_test.h
 	@mkdir -p $(UI_BUILD)
 	$(CC) $(UI_HOST_CFLAGS) $(filter %.c,$^) -o $@
 

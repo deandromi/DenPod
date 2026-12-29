@@ -80,6 +80,10 @@ int den_ui_motion_due(const den_ui_motion *motion,
     {
         return !(router->active == DEN_UI_SCREEN_GAME2048 && router->game2048.still)
                && !(router->active == DEN_UI_SCREEN_SUDOKU && router->sudoku.still)
+               && !(router->active == DEN_UI_SCREEN_SNAKE && router->snake.still)
+               && !(router->active == DEN_UI_SCREEN_CONNECT4 && router->connect4.still)
+               && !(router->active == DEN_UI_SCREEN_TETRIS && router->tetris.still)
+               && !(router->active == DEN_UI_SCREEN_MEMORY && router->memory.still)
                && router->replay[router->active - DEN_UI_SCREEN_GAME2048]
                                [router->history_index][2][0] != 0;
     }
@@ -265,7 +269,11 @@ static void den_ui_motion_sample_navigation(den_ui_motion *motion,
         int system = router->active >= DEN_UI_SCREEN_CHARGING
                      && router->active <= DEN_UI_SCREEN_ERROR;
         int still = (router->active == DEN_UI_SCREEN_GAME2048 && router->game2048.still)
-                 || (router->active == DEN_UI_SCREEN_SUDOKU && router->sudoku.still);
+                 || (router->active == DEN_UI_SCREEN_SUDOKU && router->sudoku.still)
+                 || (router->active == DEN_UI_SCREEN_SNAKE && router->snake.still)
+                 || (router->active == DEN_UI_SCREEN_CONNECT4 && router->connect4.still)
+                 || (router->active == DEN_UI_SCREEN_TETRIS && router->tetris.still)
+                 || (router->active == DEN_UI_SCREEN_MEMORY && router->memory.still);
 
         motion->direction = 0;
         if (motion->ready && !system && !still && !motion->intro && !motion->cover_x)
@@ -447,7 +455,11 @@ void den_ui_motion_sample(den_ui_motion *motion,
             && motion->screen == DEN_UI_SCREEN_GAMES
             && den_ui_router_is_game(router->active)
             && !(router->active == DEN_UI_SCREEN_GAME2048 && router->game2048.still)
-            && !(router->active == DEN_UI_SCREEN_SUDOKU && router->sudoku.still);
+            && !(router->active == DEN_UI_SCREEN_SUDOKU && router->sudoku.still)
+            && !(router->active == DEN_UI_SCREEN_SNAKE && router->snake.still)
+            && !(router->active == DEN_UI_SCREEN_CONNECT4 && router->connect4.still)
+            && !(router->active == DEN_UI_SCREEN_TETRIS && router->tetris.still)
+            && !(router->active == DEN_UI_SCREEN_MEMORY && router->memory.still);
         if (motion->intro)
         {
             motion->duration = DEN_UI_TRACK_TIME;

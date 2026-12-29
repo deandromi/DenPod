@@ -1,11 +1,12 @@
 /* den_ui_game_rounds.c — game input, options, archived rounds and replay. */
 #include "den_ui_game_rounds.h"
+#include "den_ui_game_extra.h"
 #include "den_ui_router_stack.h"
 
 uint8_t den_ui_router_is_game(den_ui_screen screen)
 {
     return (uint8_t)(screen >= DEN_UI_SCREEN_GAME2048
-                     && screen <= DEN_UI_SCREEN_TIMELINE);
+                     && screen <= DEN_UI_SCREEN_MEMORY);
 }
 
 den_err den_ui_router_seed_games(den_ui_router *router, uint32_t seed)
@@ -16,6 +17,13 @@ den_err den_ui_router_seed_games(den_ui_router *router, uint32_t seed)
     }
     den_ui_game2048_new_game(&router->game2048, seed);
     den_ui_sudoku_new_game(&router->sudoku, seed);
+    den_ui_solitaire_new_game(&router->solitaire, seed);
+    den_ui_minesweeper_new_game(&router->minesweeper, seed);
+    den_ui_othello_new_game(&router->othello, seed);
+    den_ui_snake_new_game(&router->snake, seed);
+    den_ui_connect4_new_game(&router->connect4, seed);
+    den_ui_tetris_new_game(&router->tetris, seed);
+    den_ui_memory_new_game(&router->memory, seed);
     return DEN_OK;
 }
 
@@ -35,6 +43,22 @@ static void den_ui_game_reset(den_ui_router *router, int fresh)
     else if (router->active == DEN_UI_SCREEN_CHESS)
     {
         den_ui_chess_reset(&router->chess);
+    }
+    else if (router->active == DEN_UI_SCREEN_SOLITAIRE)
+    {
+        den_ui_solitaire *game = &router->solitaire;
+        den_ui_solitaire_new_game(game, fresh ? den_ui_game_rng_next(&game->rng)
+                                              : den_ui_game_rng_next(&game->rng));
+    }
+    else if (router->active == DEN_UI_SCREEN_MINESWEEPER)
+    {
+        den_ui_minesweeper *game = &router->minesweeper;
+        den_ui_minesweeper_new_game(game, den_ui_game_rng_next(&game->rng));
+    }
+    else if (router->active == DEN_UI_SCREEN_OTHELLO)
+    {
+        den_ui_othello *game = &router->othello;
+        den_ui_othello_new_game(game, den_ui_game_rng_next(&game->rng));
     }
     else
     {
@@ -66,6 +90,29 @@ static void den_ui_game_round_summary(const den_ui_router *router, uint8_t row[6
         row[1] = router->chess.result == 1u
             ? (router->chess.pos.side ? 3u : 4u) :
             router->chess.result ? 5u : 0u;
+    }
+    else if (router->active == DEN_UI_SCREEN_SOLITAIRE)
+    {
+        uint32_t f;
+        for (f = 0u; f < DEN_UI_SOLITAIRE_FOUNDATIONS; f++)
+            score += router->solitaire.foundation[f];
+        row[1] = router->solitaire.won ? 1u : 0u;
+    }
+    else if (router->active == DEN_UI_SCREEN_MINESWEEPER)
+    {
+        score = router->minesweeper.moves;
+        row[1] = router->minesweeper.won ? 1u :
+                 router->minesweeper.lost ? 2u : 0u;
+    }
+    else if (router->active == DEN_UI_SCREEN_OTHELLO)
+    {
+        uint32_t k;
+        for (k = 0u; k < DEN_UI_OTHELLO_CELLS; k++)
+            if (router->othello.board[k] == 1u) score++;
+        row[1] = router->othello.over
+            ? (router->othello.winner == 1u ? 4u :
+               router->othello.winner == 2u ? 3u : 5u)
+            : 0u;
     }
     else
     {
@@ -297,16 +344,35 @@ static uint8_t den_ui_game_option_count(const den_ui_router *router)
     return (router->active == DEN_UI_SCREEN_NEEDLE
             || router->active == DEN_UI_SCREEN_TIMELINE) ? 5u : 7u;
 }
-
 int den_ui_game_event(den_ui_router *router, den_ui_input_event event)
 {
-    int sudoku = router->active == DEN_UI_SCREEN_SUDOKU;
-    int chess = router->active == DEN_UI_SCREEN_CHESS;
-    int tiles = router->active == DEN_UI_SCREEN_GAME2048;
-    den_ui_chess *chess_state = &router->chess;
-    den_ui_music_game *quiz = &router->quiz[router->active == DEN_UI_SCREEN_TIMELINE];
-    uint8_t *row = &router->game_options;
-    int delta = (event == DEN_UI_INPUT_DOWN) - (event == DEN_UI_INPUT_UP);
+    int sudoku;
+    int chess;
+    int tiles;
+    int solitaire;
+    int minesweeper;
+    int othello;
+    int wheel_game;
+    den_ui_chess *chess_state;
+    den_ui_music_game *quiz;
+    uint8_t *row;
+    int delta;
+
+    if (den_ui_game_extra_active(router))
+    {
+        return den_ui_game_extra_event(router, event);
+    }
+    sudoku = router->active == DEN_UI_SCREEN_SUDOKU;
+    chess = router->active == DEN_UI_SCREEN_CHESS;
+    tiles = router->active == DEN_UI_SCREEN_GAME2048;
+    solitaire = router->active == DEN_UI_SCREEN_SOLITAIRE;
+    minesweeper = router->active == DEN_UI_SCREEN_MINESWEEPER;
+    othello = router->active == DEN_UI_SCREEN_OTHELLO;
+    wheel_game = solitaire || minesweeper || othello;
+    chess_state = &router->chess;
+    quiz = &router->quiz[router->active == DEN_UI_SCREEN_TIMELINE];
+    row = &router->game_options;
+    delta = (event == DEN_UI_INPUT_DOWN) - (event == DEN_UI_INPUT_UP);
 
     if (event == DEN_UI_INPUT_MENU_HOLD)
     {
@@ -395,6 +461,10 @@ int den_ui_game_event(den_ui_router *router, den_ui_input_event event)
                     chess_state->from = 64u;
                     chess_state->promotion = 0u;
                 }
+                if (solitaire)
+                {
+                    (void)den_ui_solitaire_cancel_hold(&router->solitaire);
+                }
                 den_ui_router_pop(router);
                 break;
             case 5:
@@ -411,6 +481,22 @@ int den_ui_game_event(den_ui_router *router, den_ui_input_event event)
                     chess_state->best = -100000;
                     chess_state->dirty = 1u;
                 }
+                else if (solitaire)
+                {
+                    router->solitaire.draw_three ^= 1u;
+                }
+                else if (minesweeper)
+                {
+                    uint8_t d = (uint8_t)(router->minesweeper.difficulty + 1u);
+                    if (d >= DEN_UI_MINES_DIFFICULTIES) d = 0u;
+                    (void)den_ui_minesweeper_set_difficulty(&router->minesweeper, d);
+                }
+                else if (othello)
+                {
+                    uint8_t o = (uint8_t)(router->othello.opponent + 1u);
+                    if (o > (uint8_t)DEN_UI_OTHELLO_HARD) o = 0u;
+                    (void)den_ui_othello_set_opponent(&router->othello, o);
+                }
                 else
                 {
                     router->game2048.still ^= 1u;
@@ -426,6 +512,18 @@ int den_ui_game_event(den_ui_router *router, den_ui_input_event event)
                     chess_state->hints ^= 1u;
                     chess_state->dirty = 1u;
                 }
+                else if (solitaire)
+                {
+                    router->solitaire.still ^= 1u;
+                }
+                else if (minesweeper)
+                {
+                    router->minesweeper.still ^= 1u;
+                }
+                else if (othello)
+                {
+                    router->othello.still ^= 1u;
+                }
                 else
                 {
                     router->game2048.monochrome ^= 1u;
@@ -440,15 +538,17 @@ int den_ui_game_event(den_ui_router *router, den_ui_input_event event)
         return *row != previous || router->confirm_restart != confirming;
     }
     if (event == DEN_UI_INPUT_CENTER_HOLD
-        || (!tiles && !chess && event == DEN_UI_INPUT_PLAY_PAUSE)
+        || (!tiles && !chess && !wheel_game && event == DEN_UI_INPUT_PLAY_PAUSE)
         || (event == DEN_UI_INPUT_CENTER
             && ((tiles && (!router->game2048.won || router->game2048.over))
                 || (sudoku && router->sudoku.solved)
                 || (chess && chess_state->result)
-                || (!tiles && !chess && !sudoku
+                || (!tiles && !chess && !sudoku && !wheel_game
                     && quiz->save.stage == DEN_QUIZ_COMPLETE))))
     {
         router->game2048.motion = router->sudoku.motion = 0u;
+        router->solitaire.motion = router->minesweeper.motion =
+            router->othello.motion = 0u;
         *row = 1u;
         return 1;
     }
@@ -548,6 +648,60 @@ int den_ui_game_event(den_ui_router *router, den_ui_input_event event)
             return 1;
         }
     }
+    else if (solitaire)
+    {
+        if (event == DEN_UI_INPUT_CENTER)
+        {
+            den_ui_solitaire_press_center(&router->solitaire);
+            return 1;
+        }
+        if (event == DEN_UI_INPUT_PLAY_PAUSE)
+        {
+            den_ui_solitaire_press_play(&router->solitaire);
+            return 1;
+        }
+        if (delta)
+        {
+            den_ui_solitaire_wheel(&router->solitaire, delta);
+            return 1;
+        }
+    }
+    else if (minesweeper)
+    {
+        if (event == DEN_UI_INPUT_CENTER)
+        {
+            den_ui_minesweeper_press_center(&router->minesweeper);
+            return 1;
+        }
+        if (event == DEN_UI_INPUT_PLAY_PAUSE)
+        {
+            den_ui_minesweeper_press_play(&router->minesweeper);
+            return 1;
+        }
+        if (delta)
+        {
+            den_ui_minesweeper_wheel(&router->minesweeper, delta);
+            return 1;
+        }
+    }
+    else if (othello)
+    {
+        if (event == DEN_UI_INPUT_CENTER)
+        {
+            den_ui_othello_press_center(&router->othello);
+            return 1;
+        }
+        if (event == DEN_UI_INPUT_PLAY_PAUSE)
+        {
+            den_ui_othello_press_play(&router->othello);
+            return 1;
+        }
+        if (delta)
+        {
+            den_ui_othello_wheel(&router->othello, delta);
+            return 1;
+        }
+    }
     else
     {
         if (event == DEN_UI_INPUT_CENTER)
@@ -579,16 +733,37 @@ int den_ui_game_event(den_ui_router *router, den_ui_input_event event)
 den_err den_ui_game_options_draw(den_ui_frame *frame,
                                  const den_ui_router *router)
 {
+    if (den_ui_game_extra_active(router))
+    {
+        return den_ui_game_extra_options_draw(frame, router);
+    }
+    {
     static const char *const titles[] = {
-        "2048", "Sudoku", "Needle Drop", "Chess", "Music Timeline"
+        "2048", "Sudoku", "Needle Drop", "Chess", "Music Timeline",
+        "Solitaire", "Minesweeper", "Othello"
     };
     static const char *const modes[] = { "Two players", "Easy", "Normal" };
+    static const char *const mine_levels[] = { "Easy", "Medium", "Hard" };
+    static const char *const othello_levels[] = {
+        "2 Players", "Easy", "Medium", "Hard"
+    };
     int sudoku = router->active == DEN_UI_SCREEN_SUDOKU;
     int chess = router->active == DEN_UI_SCREEN_CHESS;
+    int solitaire = router->active == DEN_UI_SCREEN_SOLITAIRE;
+    int minesweeper = router->active == DEN_UI_SCREEN_MINESWEEPER;
+    int othello = router->active == DEN_UI_SCREEN_OTHELLO;
+    int wheel_game = solitaire || minesweeper || othello;
     const char *names[] = {
         "Resume", "Restart", "New game", "Back to Extra's",
-        chess ? "Opponent" : "Animations",
-        chess ? "Legal moves" : sudoku ? "Show conflicts" : "Accent tiles"
+        chess ? "Opponent"
+            : solitaire ? "Draw mode"
+            : minesweeper ? "Difficulty"
+            : othello ? "Opponent"
+            : "Animations",
+        chess ? "Legal moves"
+            : sudoku ? "Show conflicts"
+            : wheel_game ? "Animations"
+            : "Accent tiles"
     };
     uint32_t i;
 
@@ -619,13 +794,46 @@ den_err den_ui_game_options_draw(den_ui_frame *frame,
             selected ? DEN_UI_ACCENT : DEN_UI_INK);
         if (i >= 4u && i + 1u < den_ui_game_option_count(router))
         {
-            int off = i == 4u
-                ? (sudoku ? router->sudoku.still : router->game2048.still)
-                : chess ? !router->chess.hints
-                : sudoku ? router->sudoku.hide_conflicts
-                         : router->game2048.monochrome;
-            const char *value = (chess && i == 4u)
-                ? modes[router->chess.pos.mode] : (off ? "Off" : "On");
+            const char *value = "On";
+            int off = 0;
+            if (i == 4u)
+            {
+                if (solitaire)
+                {
+                    value = router->solitaire.draw_three ? "Draw 3" : "Draw 1";
+                    off = 0;
+                }
+                else if (minesweeper)
+                {
+                    uint8_t d = router->minesweeper.difficulty;
+                    value = d < DEN_UI_MINES_DIFFICULTIES
+                        ? mine_levels[d] : mine_levels[0];
+                    off = 0;
+                }
+                else if (othello)
+                {
+                    uint8_t o = router->othello.opponent;
+                    value = o <= (uint8_t)DEN_UI_OTHELLO_HARD
+                        ? othello_levels[o] : othello_levels[0];
+                    off = 0;
+                }
+                else
+                {
+                    off = sudoku ? router->sudoku.still : router->game2048.still;
+                    value = (chess)
+                        ? modes[router->chess.pos.mode] : (off ? "Off" : "On");
+                }
+            }
+            else
+            {
+                off = chess ? !router->chess.hints
+                    : sudoku ? router->sudoku.hide_conflicts
+                    : solitaire ? router->solitaire.still
+                    : minesweeper ? router->minesweeper.still
+                    : othello ? router->othello.still
+                    : router->game2048.monochrome;
+                value = off ? "Off" : "On";
+            }
             (void)den_ui_type_draw(frame, DEN_UI_INFO,
                 (uint16_t)(308u - den_ui_type_width(DEN_UI_INFO, value)),
                 (int16_t)y, value, DEN_UI_MUTED);
@@ -636,4 +844,5 @@ den_err den_ui_game_options_draw(den_ui_frame *frame,
         chess ? "Prev / Next choose   ·   Centre selects" :
                 "Wheel chooses   ·   Centre selects", DEN_UI_MUTED);
     return DEN_OK;
+    }
 }

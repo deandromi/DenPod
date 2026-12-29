@@ -17,17 +17,25 @@
 #include "den_ui_frame.h"
 #include "den_ui_type.h"
 
-#define DEN_UI_GAMES_COUNT 5u
-#define DEN_UI_EXTRAS_ROWS 8u
+#define DEN_UI_GAMES_COUNT 12u
+#define DEN_UI_EXTRAS_ROWS 15u
 
-/* The §4.1 pair, in the order the document names them. */
+/* The §4.1 pair, in the order the document names them, then the click-wheel
+ * games the product grew. */
 typedef enum den_ui_game_id
 {
     DEN_UI_GAME_2048 = 0,
     DEN_UI_GAME_SUDOKU,
     DEN_UI_GAME_NEEDLE,
     DEN_UI_GAME_CHESS,
-    DEN_UI_GAME_TIMELINE
+    DEN_UI_GAME_TIMELINE,
+    DEN_UI_GAME_SOLITAIRE,
+    DEN_UI_GAME_MINESWEEPER,
+    DEN_UI_GAME_OTHELLO,
+    DEN_UI_GAME_SNAKE,
+    DEN_UI_GAME_CONNECT4,
+    DEN_UI_GAME_TETRIS,
+    DEN_UI_GAME_MEMORY
 } den_ui_game_id;
 
 typedef struct den_ui_games
@@ -67,7 +75,6 @@ void den_ui_games_move(den_ui_games *games, int32_t delta);
 /* The selected game, clamped: a selected byte past the table reads as the
  * last game rather than off the end of it. */
 den_ui_game_id den_ui_games_selected(const den_ui_games *games);
-
 /* Draw the Games list into `frame`. */
 den_err den_ui_games_draw(den_ui_frame *frame, const den_ui_games *games);
 
