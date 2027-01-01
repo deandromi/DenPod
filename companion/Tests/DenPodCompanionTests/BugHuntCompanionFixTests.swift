@@ -693,9 +693,12 @@ final class BugHuntFixTestsB: XCTestCase {
     }
 
     private func makeEnvelope(count: Int = 64) -> [Float] {
-        (0..<count).map { index in
-            Float(0.2 + 0.6 * abs(sin(Double(index) * 0.37)) +
-                  0.15 * cos(Double(index) * 0.11))
+        (0..<count).map { index -> Float in
+            let x = Double(index)
+            let primary: Double = 0.6 * abs(sin(x * 0.37))
+            let secondary: Double = 0.15 * cos(x * 0.11)
+            let value: Double = 0.2 + primary + secondary
+            return Float(value)
         }
     }
 
