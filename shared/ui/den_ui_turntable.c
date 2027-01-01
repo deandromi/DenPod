@@ -423,12 +423,15 @@ static void draw_label(den_ui_frame *frame, const den_ui_now_playing *np,
     }
 }
 
-static void draw_controls(den_ui_frame *frame, uint8_t playing, unsigned angle)
+static void draw_controls(den_ui_frame *frame, const den_ui_now_playing *np,
+                          unsigned angle)
 {
     const den_rgb565 accent = frame->palette->rgb[DEN_UI_ACCENT];
     const den_rgb565 ink = frame->palette->rgb[DEN_UI_INK];
     const den_rgb565 muted = frame->palette->rgb[DEN_UI_MUTED];
     const den_rgb565 hairline = frame->palette->rgb[DEN_UI_HAIRLINE_ROLE];
+    uint8_t playing = np->playing;
+    uint8_t speed = np->playback_speed;
 
     /* 3) 24 Animated strobe dots marching around the machined aluminum rim (r = 49) */
     {
@@ -478,11 +481,16 @@ static void draw_controls(den_ui_frame *frame, uint8_t playing, unsigned angle)
         den_ui_frame_fill_clipped_rgb(frame, 121u, ty, 3u, 1u,
                                       (i == 2u) ? accent : metal_dk);
     }
-    /* Pitch slider thumb at zero-detent center */
-    den_ui_frame_fill_clipped_rgb(frame, 122u, 166u, 9u, 6u, metal_mid);
-    den_ui_frame_fill_clipped_rgb(frame, 122u, 166u, 9u, 1u, plinth_hi);
-    den_ui_frame_fill_clipped_rgb(frame, 122u, 171u, 9u, 1u, metal_dk);
-    den_ui_frame_fill_clipped_rgb(frame, 123u, 168u, 7u, 1u, ink);
+    /* Pitch slider thumb: speed 0 sits at the exact zero-detent y=166;
+     * slower speeds move down, faster speeds move up the track. */
+    {
+        static const uint8_t thumb_y[5] = { 166u, 176u, 158u, 150u, 150u };
+        uint16_t ty = (speed < 5u) ? thumb_y[speed] : 166u;
+        den_ui_frame_fill_clipped_rgb(frame, 122u, ty, 9u, 6u, metal_mid);
+        den_ui_frame_fill_clipped_rgb(frame, 122u, ty, 9u, 1u, plinth_hi);
+        den_ui_frame_fill_clipped_rgb(frame, 122u, (uint16_t)(ty + 5u), 9u, 1u, metal_dk);
+        den_ui_frame_fill_clipped_rgb(frame, 123u, (uint16_t)(ty + 2u), 7u, 1u, ink);
+    }
 
     /* 5) Bottom tactile control fascia (Start/Stop button + 33/45 RPM + DenPod mark) */
     /* Start/Stop beveled keycap */
@@ -504,8 +512,12 @@ static void draw_controls(den_ui_frame *frame, uint8_t playing, unsigned angle)
 
     den_ui_frame_fill_clipped_rgb(frame, 66u, 202u, 15u, 11u, plinth_lo);
     den_ui_frame_fill_clipped_rgb(frame, 67u, 203u, 13u, 9u, plinth_bg);
-    draw_micro_digit(frame, 69u, 205u, 4u, muted);
-    draw_micro_digit(frame, 74u, 205u, 5u, muted);
+    /* The 45 lamp lights when playback runs faster than 1.0x (speed >= 2). */
+    {
+        den_rgb565 rpm45 = (speed >= 2u) ? accent : muted;
+        draw_micro_digit(frame, 69u, 205u, 4u, rpm45);
+        draw_micro_digit(frame, 74u, 205u, 5u, rpm45);
+    }
 
     /* Subtle DenPod architectural badge mark on bottom right fascia */
     den_ui_frame_fill_clipped_rgb(frame, 92u, 206u, 28u, 1u, hairline);
@@ -633,6 +645,6 @@ void den_ui_turntable_draw(den_ui_frame *frame, const den_ui_now_playing *np)
     draw_plinth(frame);
     draw_sheen(frame, cos_a, sin_a);
     draw_label(frame, np, cos_a, sin_a);
-    draw_controls(frame, np->playing, angle);
+    draw_controls(frame, np, angle);
     draw_arm(frame, np);
 }

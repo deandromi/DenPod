@@ -299,7 +299,9 @@ void den_ui_minesweeper_press_play(den_ui_minesweeper *game)
     if ((game->cell[i] & DEN_UI_MINES_FLAG) != 0u) {
         game->cell[i] &= (uint8_t)~DEN_UI_MINES_FLAG;
         if (game->flags_used > 0u) game->flags_used--;
-    } else {
+    } else if (game->flags_used < game->mines) {
+        /* Cap flags at the mine count so "Mines 0" stays honest and every
+         * saved board passes snapshot_valid (flags_used <= mines). */
         game->cell[i] |= DEN_UI_MINES_FLAG;
         game->flags_used++;
     }
@@ -583,9 +585,9 @@ den_err den_ui_minesweeper_draw(den_ui_frame *frame, const den_ui_minesweeper *g
         (void)den_ui_type_draw(frame, DEN_UI_META,
                                (uint16_t)(DEN_FB_W - DEN_UI_MARGIN - w),
                                MN_FOOTER1_Y, moves, DEN_UI_MUTED);
-        if (game->won != 0u) hint = "Won! Centre deals again";
-        else if (game->lost != 0u) hint = "Boom! Centre retries";
-        else hint = "Wheel moves · Centre reveals · Play flags";
+        if (game->won != 0u) hint = "Won! Centre deals · Hold Centre: options";
+        else if (game->lost != 0u) hint = "Boom! Centre retries · Hold Centre: options";
+        else hint = "Wheel moves · Centre reveals · Hold Centre: options";
         w = den_ui_type_width(DEN_UI_META, hint);
         (void)den_ui_type_draw(frame, DEN_UI_META,
                                (w < DEN_FB_W) ? (uint16_t)((DEN_FB_W - w) >> 1)

@@ -9,7 +9,7 @@
 /* --- layout on the 320x240 panel ------------------------------------------ */
 #define TT_CELL 10u
 #define TT_WELL_X 28u
-#define TT_WELL_Y 28u
+#define TT_WELL_Y 35u
 #define TT_WELL_W (DEN_UI_TETRIS_COLS * TT_CELL) /* 100 px */
 #define TT_WELL_H (DEN_UI_TETRIS_ROWS * TT_CELL) /* 200 px */
 #define TT_BORDER 2u
@@ -24,8 +24,8 @@
 #define TT_LINES_VALUE_Y 152u
 #define TT_LEVEL_LABEL_Y 170u
 #define TT_LEVEL_VALUE_Y 186u
-#define TT_LEGEND_Y 206u
-#define TT_LEGEND_STEP 12u
+#define TT_LEGEND_Y 200u
+#define TT_LEGEND_STEP 11u
 
 typedef char tt_snapshot_fits[(sizeof(den_ui_tetris_snapshot) <= 256u) ? 1 : -1];
 
@@ -699,12 +699,16 @@ den_err den_ui_tetris_draw(den_ui_frame *frame, const den_ui_tetris *game)
         panel_line(frame, DEN_UI_META, TT_LEGEND_Y, "Game over", DEN_UI_MUTED);
         panel_line(frame, DEN_UI_META, TT_LEGEND_Y + TT_LEGEND_STEP,
                    "Centre restarts", DEN_UI_MUTED);
+        panel_line(frame, DEN_UI_META, TT_LEGEND_Y + 2u * TT_LEGEND_STEP,
+                   "Hold Centre: options", DEN_UI_MUTED);
     } else {
         panel_line(frame, DEN_UI_META, TT_LEGEND_Y, "Wheel move", DEN_UI_MUTED);
         panel_line(frame, DEN_UI_META, TT_LEGEND_Y + TT_LEGEND_STEP,
                    "Centre rotate", DEN_UI_MUTED);
         panel_line(frame, DEN_UI_META, TT_LEGEND_Y + 2u * TT_LEGEND_STEP,
                    "Play drop", DEN_UI_MUTED);
+        panel_line(frame, DEN_UI_META, TT_LEGEND_Y + 3u * TT_LEGEND_STEP,
+                   "Hold Centre: options", DEN_UI_MUTED);
     }
     return DEN_OK;
 }

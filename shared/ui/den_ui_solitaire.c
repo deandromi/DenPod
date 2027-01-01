@@ -795,9 +795,9 @@ den_err den_ui_solitaire_draw(den_ui_frame *frame, const den_ui_solitaire *game)
     {
         const char *hint;
         uint32_t w;
-        if (game->won != 0u) hint = "Won! Centre deals a new game";
-        else if (game->held != 0u) hint = "Centre places · Play sends · Menu cancels";
-        else hint = "Wheel moves · Centre picks · Play quick-sends";
+        if (game->won != 0u) hint = "Won! Centre deals · Hold Centre: options";
+        else if (game->held != 0u) hint = "Centre places · Play sends · Hold Centre: options";
+        else hint = "Wheel moves · Centre picks · Hold Centre: options";
         w = den_ui_type_width(DEN_UI_META, game->score_text);
         (void)den_ui_type_draw(frame, DEN_UI_META, (w < DEN_FB_W) ? (uint16_t)((DEN_FB_W - w) >> 1) : DEN_UI_MARGIN,
                                SOL_FOOTER1_Y, game->score_text, DEN_UI_MUTED);

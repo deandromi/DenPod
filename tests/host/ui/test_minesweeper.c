@@ -500,11 +500,73 @@ static int test_draw(void)
     return 0;
 }
 
+/* Over-flagging must be capped at g->mines so "Mines 0" stays honest and
+ * every saved board passes snapshot_valid (flags_used <= mines). */
+static int test_flag_cap(void)
+{
+    den_ui_minesweeper g;
+    uint32_t i;
+
+    den_ui_minesweeper_init(&g, 7u);
+    CHECK_EQ(g.mines, 10u);
+
+    /* Place flags on every cell; only the first 10 may stick. */
+    for (i = 0u; i < 64u; i++) {
+        g.cursor = (uint8_t)i;
+        den_ui_minesweeper_press_play(&g);
+    }
+    CHECK_EQ(g.flags_used, 10u);
+    CHECK_STR(g.count_text, "Mines 0");
+
+    /* The 11th flag press on an unflagged cell is a no-op. */
+    for (i = 0u; i < 64u; i++) {
+        if ((g.cell[i] & DEN_UI_MINES_FLAG) == 0u) {
+            g.cursor = (uint8_t)i;
+            den_ui_minesweeper_press_play(&g);
+            CHECK_EQ(g.flags_used, 10u);
+            CHECK((g.cell[i] & DEN_UI_MINES_FLAG) == 0u);
+            break;
+        }
+    }
+
+    /* Removing a flag frees a slot for a new one. */
+    for (i = 0u; i < 64u; i++) {
+        if ((g.cell[i] & DEN_UI_MINES_FLAG) != 0u) {
+            g.cursor = (uint8_t)i;
+            den_ui_minesweeper_press_play(&g);
+            CHECK_EQ(g.flags_used, 9u);
+            CHECK_STR(g.count_text, "Mines 1");
+            break;
+        }
+    }
+
+    /* Hard difficulty caps at 24. */
+    den_ui_minesweeper_set_difficulty(&g, (uint8_t)DEN_UI_MINES_HARD);
+    for (i = 0u; i < 96u; i++) {
+        g.cursor = (uint8_t)i;
+        den_ui_minesweeper_press_play(&g);
+    }
+    CHECK_EQ(g.flags_used, 24u);
+    CHECK_STR(g.count_text, "Mines 0");
+
+    /* A capped board still round-trips through the snapshot. */
+    {
+        den_ui_minesweeper_snapshot snap;
+        den_ui_minesweeper h;
+        den_ui_minesweeper_export(&g, &snap);
+        den_ui_minesweeper_init(&h, 1u);
+        CHECK_EQ(den_ui_minesweeper_restore(&h, &snap), 1u);
+        CHECK_EQ(h.flags_used, 24u);
+    }
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     { "difficulties", test_difficulties },
     { "first_click_safe", test_first_click_safe },
     { "flood_fill_complete", test_flood_fill_complete },
     { "flags_and_chord", test_flags_and_chord },
+    { "flag_cap", test_flag_cap },
     { "win_and_loss", test_win_and_loss },
     { "wheel", test_wheel },
     { "snapshot_round_trip", test_snapshot_round_trip },

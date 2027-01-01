@@ -617,10 +617,70 @@ static int test_deck_binding(void)
     return 0;
 }
 
+/* A reboot mid-mismatch must re-arm the flip-back timer so two open
+ * mismatched cards do not stay stuck face-up forever. */
+static int test_restore_rearms_mismatch_timer(void)
+{
+    den_ui_memory g, h;
+    den_ui_memory_snapshot snap;
+    uint8_t a, b, c, d;
+
+    den_ui_memory_init(&g, 42u);
+    CHECK_EQ(find_pair(&g, 0u, &a, &b), 2u);
+    CHECK_EQ(find_pair(&g, 1u, &c, &d), 2u);
+
+    /* Open two cards from different pairs: a mismatch. */
+    g.cursor = a;
+    den_ui_memory_press_center(&g);
+    g.cursor = c;
+    den_ui_memory_press_center(&g);
+    CHECK_EQ(g.first_open, a);
+    CHECK_EQ(g.second_open, c);
+    CHECK_EQ(g.mismatch_timer_ms, DEN_UI_MEMORY_MISMATCH_MS);
+
+    /* Export mid-mismatch and restore into a fresh game. */
+    den_ui_memory_export(&g, &snap);
+    den_ui_memory_init(&h, 1u);
+    CHECK_EQ(den_ui_memory_restore(&h, &snap), 1u);
+    CHECK_EQ(h.first_open, a);
+    CHECK_EQ(h.second_open, c);
+
+    /* The restored game must have the mismatch timer re-armed. */
+    CHECK_EQ(h.mismatch_timer_ms, DEN_UI_MEMORY_MISMATCH_MS);
+
+    /* Ticking past the threshold flips both cards back down. */
+    CHECK_EQ(den_ui_memory_tick(&h, DEN_UI_MEMORY_MISMATCH_MS), 1u);
+    CHECK_EQ(h.first_open, DEN_UI_MEMORY_NONE);
+    CHECK_EQ(h.second_open, DEN_UI_MEMORY_NONE);
+    CHECK_EQ(h.mismatch_timer_ms, 0u);
+
+    /* A restore with only one card open leaves the timer at zero. */
+    den_ui_memory_init(&g, 42u);
+    CHECK_EQ(find_pair(&g, 0u, &a, &b), 2u);
+    g.cursor = a;
+    den_ui_memory_press_center(&g);
+    CHECK_EQ(g.first_open, a);
+    CHECK_EQ(g.second_open, DEN_UI_MEMORY_NONE);
+    den_ui_memory_export(&g, &snap);
+    den_ui_memory_init(&h, 1u);
+    CHECK_EQ(den_ui_memory_restore(&h, &snap), 1u);
+    CHECK_EQ(h.first_open, a);
+    CHECK_EQ(h.mismatch_timer_ms, 0u);
+
+    /* A restore with no cards open also leaves the timer at zero. */
+    den_ui_memory_init(&g, 42u);
+    den_ui_memory_export(&g, &snap);
+    den_ui_memory_init(&h, 1u);
+    CHECK_EQ(den_ui_memory_restore(&h, &snap), 1u);
+    CHECK_EQ(h.mismatch_timer_ms, 0u);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     { "deal_distribution", test_deal_distribution },
     { "match_detection", test_match_detection },
     { "mismatch_flip", test_mismatch_flip },
+    { "restore_rearms_mismatch_timer", test_restore_rearms_mismatch_timer },
     { "win_and_best", test_win_and_best },
     { "wheel", test_wheel },
     { "snapshot_round_trip", test_snapshot_round_trip },

@@ -73,15 +73,25 @@ static den_ui_room_state effective_room(const den_ui_now_playing *np)
     return (np->playing != 0u) ? DEN_UI_ROOM_PLAYING : DEN_UI_ROOM_QUIET;
 }
 
-static void draw_volume_bar(den_ui_frame *frame, uint8_t volume_255, int sleeve)
+static void draw_volume_bar(den_ui_frame *frame, const den_ui_now_playing *np,
+                            int sleeve)
 {
     den_ui_rect r;
+    uint8_t volume_255 = np->volume_255;
+    uint8_t ceiling = np->volume_ceiling;
     unsigned t = frame->motion.progress;
     unsigned drop = frame->motion.volume_change ?
         (unsigned)den_ui_between(0,5,frame->motion.volume ? 256u-t : t) : 0u;
     uint16_t bar_x = sleeve ? 200u : 42u;
     uint16_t bar_w = (uint16_t)(NP_RIGHT_END - bar_x);
-    uint16_t fill_w = (uint16_t)(((uint32_t)bar_w * (uint32_t)volume_255) >> 8);
+    uint16_t fill_w;
+
+    /* A ceiling below 255 caps the fill so the bar tells the truth. */
+    if (ceiling > 0u && ceiling < 255u && volume_255 > ceiling)
+    {
+        volume_255 = ceiling;
+    }
+    fill_w = (uint16_t)(((uint32_t)bar_w * (uint32_t)volume_255) >> 8);
 
     (void)den_ui_type_draw(frame, DEN_UI_META, sleeve ? 170u : NP_MARGIN, (int16_t)(236u+drop), "Vol",
                            DEN_UI_MUTED);
@@ -275,6 +285,14 @@ static void draw_clock_band(den_ui_frame *frame, const den_ui_now_playing *np,
 
     if (np->scrub_active != 0u)
         mode_tag = "Scrub";
+    else if (np->playback_speed != 0u)
+    {
+        static const char *const speed_tags[] = {
+            "1.0x", "0.85x", "1.15x", "1.25x", "1.5x"
+        };
+        mode_tag = (np->playback_speed < 5u)
+            ? speed_tags[np->playback_speed] : "1.0x";
+    }
     if (mode_tag != NULL)
     {
         uint32_t width = den_ui_type_width(DEN_UI_META, mode_tag);
@@ -674,7 +692,7 @@ static void draw_full(den_ui_frame *frame, const den_ui_now_playing *np,
     }
     draw_clock_band(frame, np, visible);
     if (np->volume_visible || frame->motion.volume_change)
-        draw_volume_bar(frame, np->volume_255, sleeve);
+        draw_volume_bar(frame, np, sleeve);
 }
 
 /* Centre cycles views. Show the sequence only after leaving the player. */
@@ -741,6 +759,8 @@ static void draw_minimal(den_ui_frame *frame, const den_ui_now_playing *np)
     if (frame->motion.direction || frame->motion.track_change)
         den_ui_fade(frame,(den_ui_rect){0,165,320,55},frame->motion.track_change ?
                     frame->motion.track_progress : den_ui_arrival(&frame->motion,4));
+    if (np->volume_visible != 0u)
+        draw_volume_bar(frame, np, 0);
 }
 
 static void draw_lyrics(den_ui_frame *frame, const den_ui_now_playing *np)
@@ -1093,6 +1113,8 @@ void den_ui_now_playing_init(den_ui_now_playing *np)
     np->progress_255 = 0u;
     np->volume_255 = 128u;
     np->volume_visible = 0u;
+    np->volume_ceiling = 0u;
+    np->playback_speed = 0u;
     np->vinyl_phase = 0u;
     np->cover_kind = 0u;
     np->queue_carrying = 0u;
@@ -1152,6 +1174,8 @@ void den_ui_now_playing_sync_revision(den_ui_now_playing *np,
         np->note_first != previous->note_first || np->note_lines != previous->note_lines ||
         np->volume_visible != previous->volume_visible ||
         (np->volume_visible && np->volume_255 != previous->volume_255) ||
+        np->volume_ceiling != previous->volume_ceiling ||
+        np->playback_speed != previous->playback_speed ||
         np->shuffle != previous->shuffle || np->repeat != previous->repeat ||
         np->scrub_active != previous->scrub_active ||
         np->lyrics != previous->lyrics || np->lyric_count != previous->lyric_count ||
@@ -1176,7 +1200,7 @@ static void draw_blind(den_ui_frame *frame, const den_ui_now_playing *np)
     den_ui_type_draw_centered(frame, DEN_UI_NAME, 185, "Listening blind", DEN_UI_INK);
     den_ui_type_draw_centered(frame, DEN_UI_INFO, 215, "Centre · Reveal", DEN_UI_MUTED);
     if (np->volume_visible)
-        draw_volume_bar(frame, np->volume_255, 0);
+        draw_volume_bar(frame, np, 0);
 }
 
 void den_ui_now_playing_press_center(den_ui_now_playing *np)
@@ -1355,6 +1379,12 @@ void den_ui_now_playing_wheel(den_ui_now_playing *np, int32_t delta)
     if (next > 255)
     {
         next = 255;
+    }
+    /* A volume ceiling caps the wheel too, so the bar and the level agree. */
+    if (np->volume_ceiling > 0u && np->volume_ceiling < 255u &&
+        next > (int64_t)np->volume_ceiling)
+    {
+        next = (int64_t)np->volume_ceiling;
     }
     if (np->volume_255 != (uint8_t)next || np->volume_visible == 0u)
         ++np->revision;

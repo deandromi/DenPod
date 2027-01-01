@@ -8,7 +8,7 @@
 
 #define MEM_CARD_44 44u
 #define MEM_CARD_48 48u
-#define MEM_GAP 6u
+#define MEM_GAP 3u
 #define MEM_GRID_COLS 4u
 #define MEM_FOOTER_Y 232u
 #define MEM_COVER_SRC 112u
@@ -448,7 +448,12 @@ uint8_t den_ui_memory_restore(den_ui_memory *game,
     game->best_12 = get_le16(snap->best_12_le);
     game->best_16 = get_le16(snap->best_16_le);
     game->rng.state = get_le32(snap->rng_le);
-    game->mismatch_timer_ms = 0u;
+    /* A reboot mid-mismatch must not leave both cards stuck face-up: re-arm
+     * the flip-back timer whenever two mismatched cards are showing. */
+    game->mismatch_timer_ms =
+        (game->first_open != DEN_UI_MEMORY_NONE &&
+         game->second_open != DEN_UI_MEMORY_NONE)
+            ? DEN_UI_MEMORY_MISMATCH_MS : 0u;
     game->motion = 0u;
     game->won = compute_won(game);
     refresh_texts(game);
@@ -638,7 +643,7 @@ den_err den_ui_memory_draw(den_ui_frame *frame, const den_ui_memory *game)
     cols = MEM_GRID_COLS;
     grid_w = cols * edge + (cols - 1u) * MEM_GAP;
     x0 = ((uint32_t)DEN_FB_W - grid_w) >> 1;
-    y0 = (game->mode == DEN_UI_MEMORY_MODE_12) ? 46u : 30u;
+    y0 = (game->mode == DEN_UI_MEMORY_MODE_12) ? 46u : 35u;
 
     full.x = 0u; full.y = 0u; full.w = DEN_FB_W; full.h = DEN_FB_H;
     den_ui_frame_set_clip(frame, 0u, 0u, DEN_FB_W, DEN_FB_H);
@@ -683,7 +688,8 @@ den_err den_ui_memory_draw(den_ui_frame *frame, const den_ui_memory *game)
     }
     if (footer == NULL)
         footer = (game->first_open != DEN_UI_MEMORY_NONE)
-            ? "Centre flips · Play closes" : "Wheel moves · Centre flips";
+            ? "Centre flips · Play closes · Hold Centre: options"
+            : "Wheel moves · Centre flips · Hold Centre: options";
     {
         uint32_t w = den_ui_type_width(DEN_UI_META, footer);
         uint16_t fx = (w < (uint32_t)DEN_FB_W)

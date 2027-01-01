@@ -207,7 +207,6 @@ den_err den_ui_games_draw(den_ui_frame *frame, const den_ui_games *games)
     {
         first = DEN_UI_EXTRAS_ROWS - 7u;
     }
-    (void)den_ui_hairline(frame, 12, (uint16_t)(168u - first * GAMES_ROW_STEP), 296);
     for (i = first; i < first + 7u && i < DEN_UI_EXTRAS_ROWS; i++)
     {
         uint16_t row_y = (uint16_t)(GAMES_ROW_Y0 + ((i - first) * GAMES_ROW_STEP) + (i>=5u ? 8u : 0u));
@@ -253,7 +252,5 @@ den_err den_ui_games_draw(den_ui_frame *frame, const den_ui_games *games)
         }
     }
 
-    (void)den_ui_type_draw(frame,DEN_UI_META,246,(int16_t)(193u-first*25u),"Profile",DEN_UI_MUTED);
-    (void)den_ui_type_draw(frame,DEN_UI_META,246,(int16_t)(218u-first*25u),"Recent",DEN_UI_MUTED);
     return DEN_OK;
 }

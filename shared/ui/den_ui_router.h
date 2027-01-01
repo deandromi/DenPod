@@ -12,10 +12,10 @@
  * is a screen module's, so §3.2's freeze is not re-decided here; the router
  * only sets the palette (§5.6) and dispatches.
  *
- *   §4.2, the depth rule.  The stack has four places including the root, and a
+ *   §4.2, the depth rule.  The stack has five places including the root, and a
  *                          push into a full stack is refused rather than
  *                          overwriting one. That is the whole enforcement of
- *                          "no path in the product is deeper than four
+ *                          "no path in the product is deeper than five
  *                          screens", and it is here because this is the only
  *                          module that can see a path.
  *   §4.6, the buttons.     Wheel moves the selection in every list; Centre
@@ -75,8 +75,10 @@
 #include "den_ui_sync.h"
 #include "den_ui_tetris.h"
 
-/* §4.2: root plus three levels, and never a fifth. */
-#define DEN_UI_ROUTER_DEPTH 4u
+/* §4.2: root plus four levels, and never a sixth. The fifth slot keeps
+ * Root -> Artists -> Artist -> Album -> Now Playing navigable, so Menu from
+ * Now Playing returns to Album Info rather than skipping it. */
+#define DEN_UI_ROUTER_DEPTH 5u
 
 /* Offline Sonic DNA "Find similar" match rows (Extras -> Sonic DNA). */
 #define DEN_UI_SIMILAR_MAX 12u
@@ -483,8 +485,8 @@ uint8_t den_ui_router_take_similar_play(den_ui_router *router,
 
 /* Show a screen the product enters without a button: charging on a cable, sync
  * on the companion, error on a failure, now playing from a row. Browsing screens
- * past depth 4 return DEN_ERR_STATE (§4.2); anywhere/system screens (Now
- * Playing, Charging, Sync, Error) replace the top slot at depth 4 so playback
+ * past depth 5 return DEN_ERR_STATE (§4.2); anywhere/system screens (Now
+ * Playing, Charging, Sync, Error) replace the top slot at depth 5 so playback
  * and cable/error transitions cannot be dropped. DEN_UI_SCREEN_ROOT is Menu held
  * and never a push. DEN_ERR_ARGUMENT for a NULL router or an out-of-range id. */
 den_err den_ui_router_show(den_ui_router *router, den_ui_screen screen);

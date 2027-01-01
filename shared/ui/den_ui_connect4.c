@@ -692,8 +692,8 @@ den_err den_ui_connect4_draw(den_ui_frame *frame,
             c4_draw_win_ring(frame, cell, game->cells[cell]);
     }
     c4_label(frame, DEN_FB_W >> 1, C4_FOOTER_Y, DEN_UI_META,
-             (game->result != 0u) ? "Play deals again"
-                                  : "Wheel column · Centre drop · Play hint",
+             (game->result != 0u) ? "Play deals again · Hold Centre: options"
+                                  : "Wheel column · Centre drop · Hold Centre: options",
              DEN_UI_MUTED);
     return DEN_OK;
 }

@@ -1129,6 +1129,89 @@ static int test_np_cover_tile_cache_pixel_exact_and_fast(void)
     return 0;
 }
 
+/* The volume ceiling caps both the wheel adjustment and the bar fill;
+ * 0 and 255 mean uncapped and leave the default rendering untouched. */
+static int test_np_volume_ceiling(void)
+{
+    den_ui_now_playing np;
+
+    den_ui_now_playing_init(&np);
+    CHECK_EQ(np.volume_ceiling, 0u);
+    CHECK_EQ(np.playback_speed, 0u);
+
+    /* Uncapped (0): wheel reaches 255. */
+    den_ui_now_playing_wheel(&np, 200);
+    CHECK_EQ(np.volume_255, 255u);
+
+    /* Ceiling 153 (60%): wheel clamps at 153. */
+    den_ui_now_playing_init(&np);
+    np.volume_ceiling = 153u;
+    den_ui_now_playing_wheel(&np, 200);
+    CHECK_EQ(np.volume_255, 153u);
+    CHECK_EQ(np.volume_visible, 1u);
+
+    /* Wheel down then up: never exceeds the ceiling. */
+    den_ui_now_playing_wheel(&np, -200);
+    CHECK_EQ(np.volume_255, 0u);
+    den_ui_now_playing_wheel(&np, 200);
+    CHECK_EQ(np.volume_255, 153u);
+
+    /* Ceiling 255 is the same as uncapped. */
+    den_ui_now_playing_init(&np);
+    np.volume_ceiling = 255u;
+    den_ui_now_playing_wheel(&np, 200);
+    CHECK_EQ(np.volume_255, 255u);
+
+    /* Drawing with a ceiling clamps the bar fill. */
+    setup_frame();
+    den_ui_now_playing_init(&np);
+    np.volume_ceiling = 153u;
+    np.volume_255 = 255u;
+    np.volume_visible = 1u;
+    np.title = "So What";
+    np.artist = "Miles Davis";
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+
+    /* Minimal view draws the volume bar when visible. */
+    setup_frame();
+    den_ui_now_playing_init(&np);
+    np.view = (uint8_t)DEN_UI_NP_VIEW_MINIMAL;
+    np.volume_visible = 1u;
+    np.volume_255 = 200u;
+    np.title = "So What";
+    np.artist = "Miles Davis";
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    return 0;
+}
+
+/* Playback speed shows as a mode tag in the clock band; 0 is the default
+ * 1.0x and draws nothing extra. */
+static int test_np_playback_speed_tag(void)
+{
+    den_ui_now_playing np;
+    uint8_t speed;
+
+    setup_frame();
+    for (speed = 0u; speed < 5u; speed++) {
+        den_ui_now_playing_init(&np);
+        np.playback_speed = speed;
+        np.title = "So What";
+        np.artist = "Miles Davis";
+        np.album = "Kind of Blue";
+        np.elapsed = "4:41";
+        np.duration = "9:22";
+        CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+        CHECK_EQ(den_ui_now_playing_draw_clock(&frame, &np), DEN_OK);
+    }
+
+    /* Out-of-range speed falls back to the 1.0x tag. */
+    den_ui_now_playing_init(&np);
+    np.playback_speed = 99u;
+    np.title = "So What";
+    CHECK_EQ(den_ui_now_playing_draw(&frame, &np), DEN_OK);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     { "non-clock visual revisions", test_visual_revision },
     { "liner notes wrap UTF-8, scroll and join the Centre cycle when present",
@@ -1155,7 +1238,9 @@ static const struct den_test_case cases[] = {
     { "sleeve field cache is pixel-exact and faster",
       test_np_sleeve_field_cache_pixel_exact_and_fast },
     { "cover tile cache is pixel-exact and faster",
-      test_np_cover_tile_cache_pixel_exact_and_fast }
+      test_np_cover_tile_cache_pixel_exact_and_fast },
+    { "np_volume_ceiling", test_np_volume_ceiling },
+    { "np_playback_speed_tag", test_np_playback_speed_tag }
 };
 
 int main(void)

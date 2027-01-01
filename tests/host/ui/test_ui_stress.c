@@ -483,16 +483,17 @@ static int test_stack_depth_burst(void)
         }
     }
 
-    /* A full stack refuses a fifth browsing screen and never loses the top. */
+    /* A full stack refuses a sixth browsing screen and never loses the top. */
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_MENU_HOLD), DEN_OK);
     CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ALBUMS), DEN_OK);
     CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_SETTINGS), DEN_OK);
     CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_EQUALIZER), DEN_OK);
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ARTISTS), DEN_OK);
     CHECK_EQ(router.depth, DEN_UI_ROUTER_DEPTH);
-    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ARTISTS), DEN_ERR_STATE);
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_PLAYLISTS), DEN_ERR_STATE);
     CHECK_EQ(router.depth, DEN_UI_ROUTER_DEPTH);
-    CHECK_EQ(router.active, DEN_UI_SCREEN_EQUALIZER);
-    /* An anywhere screen replaces the top slot at depth 4; Menu then pops. */
+    CHECK_EQ(router.active, DEN_UI_SCREEN_ARTISTS);
+    /* An anywhere screen replaces the top slot at full depth; Menu then pops. */
     CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_NOW_PLAYING), DEN_OK);
     CHECK_EQ(router.depth, DEN_UI_ROUTER_DEPTH);
     CHECK_EQ(router.active, DEN_UI_SCREEN_NOW_PLAYING);

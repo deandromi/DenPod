@@ -1,4 +1,4 @@
-/* den_ui_router_stack.c — the four-screen stack and product-entered screens. */
+/* den_ui_router_stack.c — the five-screen stack and product-entered screens. */
 #include "den_ui_router_stack.h"
 
 uint8_t den_ui_router_screen_allowed(const den_ui_router *router,

@@ -584,14 +584,15 @@ den_err den_ui_othello_draw(den_ui_frame *frame, const den_ui_othello *game)
         const char *status;
         uint32_t w;
         if (game->over != 0u) {
-            status = (game->winner == 1u) ? "Black wins · Play deals again"
-                   : (game->winner == 2u) ? "White wins · Play deals again"
-                   : "Draw · Play deals again";
+            status = (game->winner == 1u) ? "Black wins · Hold Centre: options"
+                   : (game->winner == 2u) ? "White wins · Hold Centre: options"
+                   : "Draw · Hold Centre: options";
         } else if (game->passes != 0u) {
-            status = (game->turn == 1u) ? "White passes · Black to move"
-                                        : "Black passes · White to move";
+            status = (game->turn == 1u) ? "White passes · Hold Centre: options"
+                                        : "Black passes · Hold Centre: options";
         } else {
-            status = (game->turn == 1u) ? "Black to move" : "White to move";
+            status = (game->turn == 1u) ? "Black to move · Hold Centre: options"
+                                        : "White to move · Hold Centre: options";
         }
         w = den_ui_type_width(DEN_UI_META, status);
         (void)den_ui_type_draw(frame, DEN_UI_META,

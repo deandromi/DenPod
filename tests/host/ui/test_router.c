@@ -207,7 +207,7 @@ static int test_settings_equalizer_and_hold(void)
     return 0;
 }
 
-static int test_depth_four_is_refused(void)
+static int test_depth_five_is_refused(void)
 {
     static const den_ui_artist_item artist_items[1] = {
         { "Miles Davis", "4 albums", "MD" }
@@ -256,44 +256,56 @@ static int test_depth_four_is_refused(void)
     CHECK_EQ(router.depth, 4u);
     CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
 
-    /* A fifth browsing screen is still refused and leaves depth 4 intact. */
-    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_SETTINGS),
+    /* Depth 5 now allows one more browsing screen: Settings pushes. */
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_SETTINGS), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_SETTINGS);
+    CHECK_EQ(router.depth, 5u);
+
+    /* A sixth browsing screen is refused and leaves depth 5 intact. */
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ALBUMS),
              DEN_ERR_STATE);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_SETTINGS);
+    CHECK_EQ(router.depth, 5u);
+
+    /* Back to Album Info at depth 4. */
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_MENU), DEN_OK);
     CHECK_EQ(router.active, DEN_UI_SCREEN_ALBUM_INFO);
     CHECK_EQ(router.depth, 4u);
 
-    /* Centre on a track at depth 4 must reach Now Playing and set playing. */
+    /* Centre on a track at depth 4 pushes Now Playing to depth 5. */
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(router.active, DEN_UI_SCREEN_NOW_PLAYING);
-    CHECK_EQ(router.depth, 4u);
+    CHECK_EQ(router.depth, 5u);
     CHECK_EQ(router.now_playing.playing, 1u);
     CHECK_STR(router.now_playing.title, "So What");
 
-    /* Menu from Now Playing steps back to Artist Detail at depth 3. */
+    /* Menu from Now Playing returns to Album Info at depth 4 — the fifth
+     * slot keeps Album Info on the stack instead of skipping it. */
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_MENU), DEN_OK);
-    CHECK_EQ(router.active, DEN_UI_SCREEN_ARTIST_DETAIL);
-    CHECK_EQ(router.depth, 3u);
-
-    /* Re-enter Album Info at depth 4, verify PLAY_HOLD and system screens
-     * (Sync / Error) can still open at depth 4 without overflow. */
-    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_EQ(router.active, DEN_UI_SCREEN_ALBUM_INFO);
     CHECK_EQ(router.depth, 4u);
 
+    /* PLAY_HOLD at depth 4 pushes Now Playing to depth 5. */
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_PLAY_HOLD),
              DEN_OK);
     CHECK_EQ(router.active, DEN_UI_SCREEN_NOW_PLAYING);
-    CHECK_EQ(router.depth, 4u);
+    CHECK_EQ(router.depth, 5u);
 
+    /* System screens replace the top slot at depth 5. */
     CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_SYNC), DEN_OK);
     CHECK_EQ(router.active, DEN_UI_SCREEN_SYNC);
-    CHECK_EQ(router.depth, 4u);
+    CHECK_EQ(router.depth, 5u);
 
     CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ERROR), DEN_OK);
     CHECK_EQ(router.active, DEN_UI_SCREEN_ERROR);
+    CHECK_EQ(router.depth, 5u);
+
+    /* One Menu pops back to Album Info at depth 4. */
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_MENU), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_ALBUM_INFO);
     CHECK_EQ(router.depth, 4u);
 
-    /* One Menu pops back to Artist Detail at depth 3. */
+    /* Menu again pops to Artist Detail at depth 3. */
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_MENU), DEN_OK);
     CHECK_EQ(router.active, DEN_UI_SCREEN_ARTIST_DETAIL);
     CHECK_EQ(router.depth, 3u);
@@ -363,15 +375,15 @@ static int test_draw_guards_and_system_screens(void)
     CHECK_EQ(den_ui_router_show(&router, (den_ui_screen)99), DEN_ERR_ARGUMENT);
 
     /* Charging, sync and error are entered by the product and drawn like any
-     * other screen; at depth 4, anywhere/system screens replace the top slot
-     * while a fifth browsing screen is still refused. */
+     * other screen; they push up to depth 5, then replace the top slot,
+     * while a sixth browsing screen is still refused. */
     CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_CHARGING), DEN_OK);
     CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
     CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_SYNC), DEN_OK);
     CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
     CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_ERROR), DEN_OK);
     CHECK_EQ(router.active, DEN_UI_SCREEN_ERROR);
-    CHECK_EQ(router.depth, 4u);
+    CHECK_EQ(router.depth, 5u);
     CHECK_EQ(den_ui_router_draw(&frame, &router), DEN_OK);
     CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_SETTINGS),
              DEN_ERR_STATE);
@@ -439,12 +451,12 @@ static int test_settings_rows_and_track_to_now_playing(void)
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_BACKLIGHT].value, "30 s");
 
-    /* Row 5: Volume limit (Off <-> On). */
+    /* Row 5: Volume limit cycles monotonically Off -> 60%. */
     router.category = 1u;
     router.category_row = 1u;
     den_ui_settings_select(&router.settings, DEN_UI_ROUTER_ROW_VOLUME_LIMIT);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
-    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_VOLUME_LIMIT].value, "On");
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_VOLUME_LIMIT].value, "60%");
 
     /* Album Info -> Now Playing when a track is selected. */
     den_ui_album_info_init(&album_info, &album_meta, album_tracks, 1u);
@@ -720,9 +732,10 @@ static int test_volume_limit_get_set(void)
     CHECK_EQ(den_ui_router_volume_limit(&router), 0u);
     CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_VOLUME_LIMIT].value, "Off");
 
+    /* Level codes are persisted: 1 = 80%. */
     CHECK_EQ(den_ui_router_set_volume_limit(&router, 1u), DEN_OK);
     CHECK_EQ(den_ui_router_volume_limit(&router), 1u);
-    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_VOLUME_LIMIT].value, "On");
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_VOLUME_LIMIT].value, "80%");
 
     CHECK_EQ(den_ui_router_set_volume_limit(&router, 2u), DEN_ERR_ARGUMENT);
     CHECK_EQ(den_ui_router_volume_limit(&router), 1u);
@@ -731,14 +744,37 @@ static int test_volume_limit_get_set(void)
     CHECK_EQ(den_ui_router_volume_limit(&router), 0u);
     CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_VOLUME_LIMIT].value, "Off");
 
-    /* The Settings Centre press toggles the same row the setter writes. */
+    /* The Settings Centre press cycles monotonically:
+     * Off(0) -> 60%(2) -> 70%(3) -> 80%(1) -> 85%(4) -> 90%(5) -> Off(0). */
     den_ui_root_move(&router.root, 8);
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
     router.category = 1u;
     router.category_row = 1u;
     den_ui_settings_select(&router.settings, DEN_UI_ROUTER_ROW_VOLUME_LIMIT);
+
     CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
-    CHECK_EQ(den_ui_router_volume_limit(&router), 1u);
+    CHECK_EQ(den_ui_router_volume_limit_level(&router), 2u);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_VOLUME_LIMIT].value, "60%");
+
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(den_ui_router_volume_limit_level(&router), 3u);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_VOLUME_LIMIT].value, "70%");
+
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(den_ui_router_volume_limit_level(&router), 1u);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_VOLUME_LIMIT].value, "80%");
+
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(den_ui_router_volume_limit_level(&router), 4u);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_VOLUME_LIMIT].value, "85%");
+
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(den_ui_router_volume_limit_level(&router), 5u);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_VOLUME_LIMIT].value, "90%");
+
+    CHECK_EQ(den_ui_router_handle_event(&router, DEN_UI_INPUT_CENTER), DEN_OK);
+    CHECK_EQ(den_ui_router_volume_limit_level(&router), 0u);
+    CHECK_STR(router.setting_rows[DEN_UI_ROUTER_ROW_VOLUME_LIMIT].value, "Off");
 
     CHECK_EQ(den_ui_router_volume_limit(NULL), 0u);
     CHECK_EQ(den_ui_router_set_volume_limit(NULL, 1u), DEN_ERR_ARGUMENT);
@@ -782,6 +818,45 @@ static int test_eq_preset_get_set(void)
 
     CHECK_EQ(den_ui_router_eq_preset(NULL), 0u);
     CHECK_EQ(den_ui_router_set_eq_preset(NULL, 0u), DEN_ERR_ARGUMENT);
+    return 0;
+}
+
+/* A wheel turn clamped at the dB limit changes nothing: it must not wipe
+ * the preset name or set the custom flag. */
+static int test_eq_noop_wheel_keeps_preset(void)
+{
+    den_ui_router router;
+
+    den_ui_router_init(&router);
+
+    /* Set a preset, then push the EQ screen. */
+    CHECK_EQ(den_ui_router_set_eq_preset(&router, 2u), DEN_OK);
+    CHECK_STR(router.equalizer.preset_name, "Warm");
+    CHECK_EQ(router.eq_custom_active, 0u);
+    CHECK_EQ(den_ui_router_show(&router, DEN_UI_SCREEN_EQUALIZER), DEN_OK);
+    CHECK_EQ(router.active, DEN_UI_SCREEN_EQUALIZER);
+
+    /* Wheel up to the +12 dB clamp on band 0. */
+    router.equalizer.levels_db[0] = DEN_UI_EQ_MAX_DB;
+    router.equalizer.selected_band = 0u;
+    CHECK_EQ(den_ui_router_input(&router, DEN_UI_INPUT_WHEEL_CW), 0);
+    /* The clamp means no change: preset name and custom flag survive. */
+    CHECK_STR(router.equalizer.preset_name, "Warm");
+    CHECK_EQ(router.eq_custom_active, 0u);
+    CHECK_EQ(router.equalizer.levels_db[0], DEN_UI_EQ_MAX_DB);
+
+    /* Wheel down from the clamp: a real change marks Custom. */
+    CHECK_EQ(den_ui_router_input(&router, DEN_UI_INPUT_WHEEL_CCW), 1);
+    CHECK_STR(router.equalizer.preset_name, "Custom");
+    CHECK_EQ(router.eq_custom_active, 1u);
+    CHECK_EQ(router.equalizer.levels_db[0], DEN_UI_EQ_MAX_DB - 1);
+
+    /* Now at the bottom clamp: wheel down is a no-op and keeps Custom. */
+    router.equalizer.levels_db[0] = DEN_UI_EQ_MIN_DB;
+    CHECK_EQ(den_ui_router_input(&router, DEN_UI_INPUT_WHEEL_CCW), 0);
+    CHECK_STR(router.equalizer.preset_name, "Custom");
+    CHECK_EQ(router.eq_custom_active, 1u);
+    CHECK_EQ(router.equalizer.levels_db[0], DEN_UI_EQ_MIN_DB);
     return 0;
 }
 
@@ -1538,7 +1613,7 @@ static int test_empty_list_does_not_open_detail(void)
 
     /* §4.3 / §6.4: Centre opens the detail only with a selection to open.
      * Per pair: empty stays, selection past the end stays, valid opens.
-     * (Populated opens are also covered by depth_four_is_refused.) */
+     * (Populated opens are also covered by depth_five_is_refused.) */
     for (i = 0u; i < (uint32_t)(sizeof(rows) / sizeof(rows[0])); i++)
     {
         *rows[i].count = 0u;
@@ -1975,7 +2050,7 @@ static const struct den_test_case cases[] = {
     { "root_open_and_menu", test_root_open_and_menu },
     { "settings_accent_cycle_is_live", test_settings_accent_cycle_is_live },
     { "settings_equalizer_and_hold", test_settings_equalizer_and_hold },
-    { "depth_four_is_refused", test_depth_four_is_refused },
+    { "depth_five_is_refused", test_depth_five_is_refused },
     { "now_playing_menu_steps_back", test_now_playing_menu_steps_back },
     { "draw_guards_and_system_screens", test_draw_guards_and_system_screens },
     { "settings_rows_and_track_to_now_playing",
@@ -1989,6 +2064,7 @@ static const struct den_test_case cases[] = {
     { "repeat_get_set", test_repeat_get_set },
     { "volume_limit_get_set", test_volume_limit_get_set },
     { "eq_preset_get_set", test_eq_preset_get_set },
+    { "eq_noop_wheel_keeps_preset", test_eq_noop_wheel_keeps_preset },
     { "about_value_is_copied", test_about_value_is_copied },
     { "about_row_fits", test_about_row_fits },
     { "brightness_cycle_and_level", test_brightness_cycle_and_level },

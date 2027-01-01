@@ -11,7 +11,8 @@ typedef enum den_ui_router_setting_kind
     DEN_UI_ROUTER_SETTING_PROGRESS,
     DEN_UI_ROUTER_SETTING_ACCENT,
     DEN_UI_ROUTER_SETTING_BATTERY,
-    DEN_UI_ROUTER_SETTING_EQUALIZER
+    DEN_UI_ROUTER_SETTING_EQUALIZER,
+    DEN_UI_ROUTER_SETTING_VOLUME_LIMIT
 } den_ui_router_setting_kind;
 
 typedef struct den_ui_router_setting_descriptor
@@ -30,8 +31,15 @@ typedef struct den_ui_router_setting_descriptor
 
 static const char *const den_ui_settings_album_view[] = { "Covers", "List" };
 static const char *const den_ui_settings_on_off[] = { "Off", "On" };
+/* Level codes are persisted (settings.bin byte 12): 0=Off, 1=80%, 2=60%,
+ * 3=70%, 4=85%, 5=90%. The labels must stay in code order. */
 static const char *const den_ui_settings_volume_limits[] = {
-    "Off", "On", "60%", "70%", "85%", "90%"
+    "Off", "80%", "60%", "70%", "85%", "90%"
+};
+/* Centre cycles monotonically by percentage: Off -> 60 -> 70 -> 80 -> 85 ->
+ * 90 -> Off. Each entry is the next level code for the current one. */
+static const uint8_t den_ui_settings_volume_limit_next[DEN_UI_ROUTER_VOLUME_LIMIT_LEVELS] = {
+    2u, 4u, 3u, 1u, 5u, 0u
 };
 static const char *const den_ui_settings_speed[] = {
     "1.0x", "0.85x", "1.15x", "1.25x", "1.5x"
@@ -74,7 +82,7 @@ static const den_ui_router_setting_descriptor
       2u, 0u, 0u, 1u, 1u, 0u, den_ui_router_set_shuffle },
     { "Backlight timeout", den_ui_settings_backlight, DEN_UI_ROUTER_SETTING_OPTIONS,
       5u, 1u, 1u, 1u, 0u, 0u, den_ui_router_set_backlight_index },
-    { "Volume limit", den_ui_settings_volume_limits, DEN_UI_ROUTER_SETTING_OPTIONS,
+    { "Volume limit", den_ui_settings_volume_limits, DEN_UI_ROUTER_SETTING_VOLUME_LIMIT,
       DEN_UI_ROUTER_VOLUME_LIMIT_LEVELS, 0u, 0u, 0u, 0u, 0u,
       den_ui_router_set_volume_limit_level },
     { "About", NULL, DEN_UI_ROUTER_SETTING_NOOP,
@@ -239,6 +247,14 @@ static void den_ui_settings_toggle(den_ui_router *router, uint32_t row)
     case DEN_UI_ROUTER_SETTING_EQUALIZER:
         (void)den_ui_router_push(router, DEN_UI_SCREEN_EQUALIZER);
         break;
+    case DEN_UI_ROUTER_SETTING_VOLUME_LIMIT:
+    {
+        uint8_t cur = den_ui_router_volume_limit_level(router);
+        uint8_t next = (cur < DEN_UI_ROUTER_VOLUME_LIMIT_LEVELS)
+            ? den_ui_settings_volume_limit_next[cur] : 0u;
+        (void)den_ui_router_set_volume_limit_level(router, next);
+        break;
+    }
     case DEN_UI_ROUTER_SETTING_NOOP:
     default:
         break;
@@ -354,12 +370,6 @@ den_err den_ui_router_settings_draw(den_ui_frame *frame,
         {
             unsigned key = den_ui_settings_groups[group - 1u][i];
             rows[i] = router->setting_rows[key];
-            /* The flat row still spells level 1 "On" for its legacy API. */
-            if (key == DEN_UI_ROUTER_ROW_VOLUME_LIMIT &&
-                den_ui_router_volume_limit_level(router) == 1u)
-            {
-                rows[i].value = "80%";
-            }
             if (den_ui_settings_descriptors[key].boolean != 0u ||
                 (key == DEN_UI_ROUTER_ROW_VOLUME_LIMIT &&
                  den_ui_router_volume_limit_level(router) == 0u))

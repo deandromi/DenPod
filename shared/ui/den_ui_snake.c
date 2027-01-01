@@ -641,10 +641,10 @@ den_err den_ui_snake_draw(den_ui_frame *frame, const den_ui_snake *game) {
     (void)den_ui_fill(frame, line, DEN_UI_HAIRLINE_ROLE);
     line.x = (uint16_t)(SN_FRAME_X + SN_FRAME_W - 1u);
     (void)den_ui_fill(frame, line, DEN_UI_HAIRLINE_ROLE);
-    if (game->over != 0u) hint = "Centre or Play: new game";
-    else if (game->paused != 0u) hint = "Centre: resume";
-    else if (game->wrap_walls != 0u) hint = "Wheel: turn  Portal  Play: boost";
-    else hint = "Wheel: turn  Centre: pause  Play: boost";
+    if (game->over != 0u) hint = "Centre or Play: new game · Hold Centre: options";
+    else if (game->paused != 0u) hint = "Centre: resume · Hold Centre: options";
+    else if (game->wrap_walls != 0u) hint = "Wheel: turn  Play: boost · Hold Centre: options";
+    else hint = "Wheel: turn  Centre: pause · Hold Centre: options";
     den_ui_type_draw_centered(frame, DEN_UI_META, (int16_t)SN_FOOTER_Y,
                               hint, DEN_UI_MUTED);
     return DEN_OK;

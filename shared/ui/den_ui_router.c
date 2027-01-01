@@ -39,12 +39,16 @@ static int den_ui_router_move(den_ui_router *router, int32_t delta)
         uint8_t band = equalizer->selected_band < DEN_UI_EQ_BANDS
             ? equalizer->selected_band : 0u;
         int8_t old = equalizer->levels_db[band];
-        int changed;
         den_ui_equalizer_adjust(equalizer, (int8_t)delta);
-        changed = !router->eq_custom_active || equalizer->levels_db[band] != old;
+        /* A wheel turn clamped at the dB limit changes nothing: leave the
+         * preset name and the custom flag alone so a no-op cannot wipe them. */
+        if (equalizer->levels_db[band] == old)
+        {
+            return 0;
+        }
         equalizer->preset_name = "Custom";
         router->eq_custom_active = 1u;
-        return changed;
+        return 1;
     }
     case DEN_UI_SCREEN_NOW_PLAYING:
     {

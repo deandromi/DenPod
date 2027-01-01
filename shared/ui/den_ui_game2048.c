@@ -371,7 +371,7 @@ uint8_t den_ui_game2048_is_over(const den_ui_game2048 *game)
 
 static void draw_status(den_ui_frame *frame, const den_ui_game2048 *game)
 {
-    char line[56];
+    char line[80];
     uint32_t len = 0u;
     uint32_t w;
     uint16_t x;
@@ -380,16 +380,17 @@ static void draw_status(den_ui_frame *frame, const den_ui_game2048 *game)
     if (game->over != 0u)
     {
         den_ui_games_append(line, sizeof(line), &len,
-                            "No moves left   ·   Centre options");
+                            "No moves left   ·   Hold Centre: options");
     }
     else if (game->won != 0u)
     {
         den_ui_games_append(line, sizeof(line), &len,
-                            "2048! Centre keeps going");
+                            "2048! Centre keeps going · Hold Centre: options");
     }
     else
     {
-        den_ui_games_append(line, sizeof(line), &len, "Menu up   ·   Play down   ·   Centre options");
+        den_ui_games_append(line, sizeof(line), &len,
+                            "Menu up · Play down · Prev/Next left/right · Hold Centre: options");
     }
     w = den_ui_type_width(DEN_UI_META, line);
     x = (w < DEN_FB_W) ? (uint16_t)((DEN_FB_W - w) >> 1) : DEN_UI_MARGIN;

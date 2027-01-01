@@ -70,6 +70,8 @@ typedef struct den_ui_now_playing
     uint8_t progress_255;       /* 0..255 track progress */
     uint8_t volume_255;         /* 0..255 volume level */
     uint8_t volume_visible;     /* non-zero while volume overlay is shown */
+    uint8_t volume_ceiling;     /* 0 or 255 = uncapped; else max volume_255 */
+    uint8_t playback_speed;     /* 0=1.0x, 1=0.85x, 2=1.15x, 3=1.25x, 4=1.5x */
     uint8_t vinyl_phase;        /* 0..3 rotation phase for vinyl view */
     uint8_t cover_kind;         /* fallback palette index (0..5) */
     uint8_t queue_carrying;     /* non-zero while reordering picked-up row */

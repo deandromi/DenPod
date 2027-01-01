@@ -36,6 +36,21 @@ static void setup_frame(void)
     den_ui_frame_bind(&frame, &fb);
 }
 
+static uint32_t count_nonzero_pixels(void)
+{
+    uint32_t i;
+    uint32_t n = 0u;
+
+    for (i = 0u; i < DEN_FB_PIXELS; i++)
+    {
+        if (pixels[i] != 0u)
+        {
+            n++;
+        }
+    }
+    return n;
+}
+
 static uint32_t count_nonzero(const uint8_t *cells, uint32_t count)
 {
     uint32_t i;
@@ -1018,8 +1033,35 @@ static int test_game_draw_guards(void)
     return 0;
 }
 
+/* The Games list must draw cleanly at every scroll position: no stray
+ * fixed-x labels and no unsigned hairline underflow when scrolled. */
+static int test_games_list_scrolled_draw(void)
+{
+    den_ui_games games;
+    uint32_t sel;
+
+    setup_frame();
+    den_ui_games_init(&games);
+
+    /* Draw at every selection: scrolled headers must not underflow. */
+    for (sel = 0u; sel < DEN_UI_EXTRAS_ROWS; sel++) {
+        games.selected = (uint8_t)sel;
+        setup_frame();
+        CHECK_EQ(den_ui_games_draw(&frame, &games), DEN_OK);
+        CHECK(count_nonzero_pixels() > 100u);
+    }
+
+    /* Specifically the deepest scroll (selected = 14, first = 8) where the
+     * old 168u - first * 25u hairline wrapped to a huge y. */
+    games.selected = (uint8_t)(DEN_UI_EXTRAS_ROWS - 1u);
+    setup_frame();
+    CHECK_EQ(den_ui_games_draw(&frame, &games), DEN_OK);
+    return 0;
+}
+
 static const struct den_test_case cases[] = {
     { "fmt_and_rng", test_fmt_and_rng },
+    { "games_list_scrolled_draw", test_games_list_scrolled_draw },
     { "g2048_init_and_determinism", test_2048_init_and_determinism },
     { "g2048_moves_merge_and_spawn", test_2048_moves_merge_and_spawn },
     { "g2048_aim_win_over", test_2048_aim_win_over },
