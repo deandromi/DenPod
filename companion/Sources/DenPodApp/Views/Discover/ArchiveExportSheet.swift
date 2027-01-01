@@ -66,8 +66,16 @@ struct ArchiveExportSheet: View {
     @State private var result: ArchiveExportResult?
     @State private var errorMessage: String?
 
+    /// L12: only offer the transitions toggle when the mixtape actually
+    /// carries cues; otherwise show a calm note instead of a dead toggle.
     private var showsTransitionsToggle: Bool {
-        if case .mixtape = subject { return true }
+        if case .mixtape(_, _, let cues) = subject { return !cues.isEmpty }
+        return false
+    }
+
+    /// L12: a calm explanation shown when a mixtape has no transition cues.
+    private var showsNoTransitionsNote: Bool {
+        if case .mixtape(_, _, let cues) = subject { return cues.isEmpty }
         return false
     }
 
@@ -171,6 +179,10 @@ struct ArchiveExportSheet: View {
                 Toggle("Transitions JSON", isOn: $includeTransitionsJSON)
                     .toggleStyle(.checkbox)
                     .font(DenPodTheme.infoFont)
+            } else if showsNoTransitionsNote {
+                Text("No transition cues planned for this mixtape")
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
             }
 
             Toggle("SHA-256 Manifest", isOn: $includeManifest)
@@ -329,8 +341,17 @@ struct ArchiveExportSheet: View {
 
         guard panel.runModal() == .OK, let parentURL = panel.url else { return }
 
-        let destination = parentURL.appendingPathComponent(
+        // L13: if the derived subfolder already exists, pick a unique
+        // suffixed name ("Title 2", "Title 3", …) so re-exporting never
+        // fails with a raw error.
+        var destination = parentURL.appendingPathComponent(
             subject.suggestedFolderName, isDirectory: true)
+        var suffix = 2
+        while FileManager.default.fileExists(atPath: destination.path) {
+            destination = parentURL.appendingPathComponent(
+                "\(subject.suggestedFolderName) \(suffix)", isDirectory: true)
+            suffix += 1
+        }
         runExport(to: destination)
     }
 

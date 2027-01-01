@@ -353,6 +353,14 @@ public struct LibraryBrowserView: View {
 
     @MainActor
     private func loadFacts(for tracks: [Track]) async {
+        // Prune facts and lyric lines for hashes that no longer exist — after
+        // a tag edit re-keys a staged track's content hash (H4/H5), the old
+        // hash's cached entries are stale and must not linger.
+        let currentHashes = Set(tracks.map(\.contentHash))
+        if loadedFacts.keys.contains(where: { !currentHashes.contains($0) }) {
+            loadedFacts = loadedFacts.filter { currentHashes.contains($0.key) }
+        }
+
         let missing = tracks.filter { loadedFacts[$0.contentHash] == nil }
         await loadLyricLines(for: tracks)
 
@@ -379,17 +387,49 @@ public struct LibraryBrowserView: View {
 
     /// Load timed lyric lines for tracks that do not have them cached yet.
     /// Reads only what is already on disk (§7.4).
+    ///
+    /// M13: uses `loadLyricsLinesAsync(for:)` — the synchronous
+    /// `loadLyricsLines(for:)` touches the disk on the main actor. Lookups
+    /// run in chunks of at most 6 concurrent detached tasks, so a large
+    /// library never spawns unbounded I/O.
     private func loadLyricLines(for tracks: [Track]) async {
-        var loaded: [String: [LyricsLine]] = [:]
-        for track in tracks {
-            if Task.isCancelled { break }
+        let missing = tracks.filter { track in
             let trackID = DenPodLibraryRowIdentity.trackID(for: track)
-            if lyricLinesByTrackID[trackID] != nil { continue }
-            let lines = store.loadLyricsLines(for: track)
-            if !lines.isEmpty {
-                loaded[trackID] = lines
-            }
+            return lyricLinesByTrackID[trackID] == nil
         }
+        guard !missing.isEmpty else { return }
+
+        var loaded: [String: [LyricsLine]] = [:]
+        let limit = 6
+        var start = 0
+
+        while start < missing.count {
+            if Task.isCancelled { break }
+            let end = min(start + limit, missing.count)
+            let chunk = Array(missing[start..<end])
+
+            // Up to `limit` concurrent lookups. Each `loadLyricsLinesAsync`
+            // suspends here while its own detached task does the file I/O,
+            // so the main actor stays responsive (M13).
+            var tasks: [Task<(String, [LyricsLine]), Never>] = []
+            for track in chunk {
+                let trackID = DenPodLibraryRowIdentity.trackID(for: track)
+                tasks.append(Task { @MainActor in
+                    let lines = await store.loadLyricsLinesAsync(for: track)
+                    return (trackID, lines)
+                })
+            }
+            for task in tasks {
+                if Task.isCancelled { break }
+                let (trackID, lines) = await task.value
+                if !lines.isEmpty {
+                    loaded[trackID] = lines
+                }
+            }
+
+            start = end
+        }
+
         if Task.isCancelled { return }
         if !loaded.isEmpty {
             lyricLinesByTrackID.merge(loaded) { _, new in new }

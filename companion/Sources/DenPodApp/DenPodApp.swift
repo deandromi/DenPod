@@ -126,14 +126,15 @@ public struct DenPodApp: App {
     }
 
     /// Find Everywhere: every searchable section keeps its search field; a
-    /// section without one (Playlists, History, Discover, Settings, Updates)
-    /// switches to Tracks before focusing.
+    /// section without one (Playlists, Discover, Settings, Updates) switches
+    /// to Tracks before focusing. History keeps its own search field, so ⌘F
+    /// focuses it in place rather than yanking the person to Tracks (H8).
     @MainActor
     private func switchToSearchableSectionIfNeeded() {
         switch store.selectedSection {
-        case .albums, .artists, .tracks, .podcasts, .audiobooks, .games:
+        case .albums, .artists, .tracks, .podcasts, .audiobooks, .games, .history:
             break
-        case .playlists, .history, .discover, .settings, .updatesAndRepair:
+        case .playlists, .discover, .settings, .updatesAndRepair:
             store.selectedSection = .tracks
         }
     }

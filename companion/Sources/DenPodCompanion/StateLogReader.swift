@@ -113,12 +113,22 @@ public struct StateLogSnapshot: Equatable, Sendable {
     /// visitor resets its status on every On-the-Go record, so a refused
     /// last record fails the load rather than leaving an older list in place.
     public let onTheGoHashes: [UInt64]
+    /// The volume-limit level the device last logged (state-log type 1,
+    /// key 5 — `DEN_PREFS_TYPE_SETTING` / `DEN_PREFS_KEY_VOLUME_LIMIT`): the
+    /// one-byte payload `den_prefs_save_byte` wrote, decoded as a
+    /// `DeviceSettings.VolumeLimitLevel` so a 60%/70%/80%/85%/90% cap set on
+    /// the iPod survives the read exactly. Nil when the device never logged
+    /// the setting, when its last record carried a different payload length
+    /// (ignored, exactly as `prefs_visit_byte` in `firmware/den_prefs.c`
+    /// ignores it), or when the last byte was outside the six levels.
+    public let volumeLimitLevel: DeviceSettings.VolumeLimitLevel?
 
     public init(activeBank: Int, sequence: UInt32, rawRecordCount: Int,
                 resumes: [UInt64: UInt32], lastFailure: StateLogFailure?,
                 scrobbles: [StateLogScrobble],
                 pins: [DeviceMemoryPin] = [],
-                onTheGoHashes: [UInt64] = []) {
+                onTheGoHashes: [UInt64] = [],
+                volumeLimitLevel: DeviceSettings.VolumeLimitLevel? = nil) {
         self.activeBank = activeBank
         self.sequence = sequence
         self.rawRecordCount = rawRecordCount
@@ -127,6 +137,7 @@ public struct StateLogSnapshot: Equatable, Sendable {
         self.scrobbles = scrobbles
         self.pins = pins
         self.onTheGoHashes = onTheGoHashes
+        self.volumeLimitLevel = volumeLimitLevel
     }
 }
 
@@ -173,6 +184,12 @@ public enum StateLogReader {
     /// record, type 10, key 1.
     public static let onTheGoRecordType: UInt16 = 10
     public static let onTheGoRecordKey: UInt32 = 1
+    /// `DEN_PREFS_TYPE_SETTING` / `DEN_PREFS_KEY_VOLUME_LIMIT` from
+    /// `firmware/den_prefs.h`: the volume limit is a one-byte setting record,
+    /// type 1, key 5, written by `den_prefs_save_volume_limit` through
+    /// `den_prefs_save_byte`.
+    public static let volumeLimitRecordType: UInt16 = 1
+    public static let volumeLimitRecordKey: UInt32 = 5
     /// `DEN_PREFS_OTG_HEADER_BYTES`: u32 version, u16 count, u16 reserved.
     public static let onTheGoHeaderBytes = 8
     /// `DEN_PREFS_OTG_MAX_TRACKS`: at most 120 hashes (968 bytes) ride in the
@@ -292,7 +309,8 @@ public enum StateLogReader {
                                 lastFailure: scan.lastFailure,
                                 scrobbles: scan.scrobbles,
                                 pins: scan.pins,
-                                onTheGoHashes: scan.onTheGoHashes)
+                                onTheGoHashes: scan.onTheGoHashes,
+                                volumeLimitLevel: scan.volumeLimitLevel)
     }
 
     private struct BankHeader {
@@ -328,6 +346,7 @@ public enum StateLogReader {
         var scrobbles: [StateLogScrobble] = []
         var pins: [DeviceMemoryPin] = []
         var onTheGoHashes: [UInt64] = []
+        var volumeLimitLevel: DeviceSettings.VolumeLimitLevel?
     }
 
     private struct LiveResume {
@@ -362,6 +381,7 @@ public enum StateLogReader {
         var pinLive: [UInt32: LivePin] = [:]
         var newestPinSequence: UInt32 = 0
         var onTheGoHashes: [UInt64] = []
+        var volumeLimitLevel: DeviceSettings.VolumeLimitLevel?
 
         while offset + frameHeaderBytes <= bankSize {
             let headerData = try source.read(at: bankOffset + offset,
@@ -405,13 +425,15 @@ public enum StateLogReader {
                    resumeLive: &resumeLive, failureLive: &failureLive,
                    scrobbleLive: &scrobbleLive, pinLive: &pinLive,
                    newestPinSequence: &newestPinSequence,
-                   onTheGoHashes: &onTheGoHashes)
+                   onTheGoHashes: &onTheGoHashes,
+                   volumeLimitLevel: &volumeLimitLevel)
             offset += frameHeaderBytes + Int(length)
         }
 
         var result = ScanResult()
         result.rawRecordCount = rawRecordCount
         result.onTheGoHashes = onTheGoHashes
+        result.volumeLimitLevel = volumeLimitLevel
 
         for live in resumeLive.values {
             result.resumes[live.hash] = live.elapsed
@@ -460,7 +482,8 @@ public enum StateLogReader {
                                scrobbleLive: inout [UInt32: LiveScrobble],
                                pinLive: inout [UInt32: LivePin],
                                newestPinSequence: inout UInt32,
-                               onTheGoHashes: inout [UInt64]) {
+                               onTheGoHashes: inout [UInt64],
+                               volumeLimitLevel: inout DeviceSettings.VolumeLimitLevel?) {
         switch type {
         case 2 where payload.count == 12: // DEN_PREFS_TYPE_RESUME
             let high = u32(payload, 0)
@@ -512,6 +535,15 @@ public enum StateLogReader {
             // clears the hashes here too. Records of other keys or types are
             // not On-the-Go and never touch this list.
             onTheGoHashes = decodeOnTheGoPayload(payload) ?? []
+        case volumeLimitRecordType where key == volumeLimitRecordKey:
+            // `prefs_visit_byte` in firmware/den_prefs.c: a setting record
+            // counts only when its payload is exactly one byte, and the last
+            // such record wins — the same live-set rule the device's own
+            // `den_prefs_load_byte` applies. The byte is the level
+            // `den_prefs_save_volume_limit` wrote; outside the six levels it
+            // decodes to nil rather than a guessed cap.
+            guard payload.count == 1 else { break }
+            volumeLimitLevel = DeviceSettings.VolumeLimitLevel(rawValue: payload[0])
         default:
             break
         }

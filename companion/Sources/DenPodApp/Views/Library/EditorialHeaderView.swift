@@ -78,6 +78,11 @@ struct EditorialHeaderView: View {
                         .buttonStyle(.plain)
                         .font(DenPodTheme.metaFont)
                         .foregroundStyle(DenPodTheme.ink)
+                    } else if showsDeviceOnlyEditNote {
+                        Text("Only local staged Mac files can be edited — re-add from your Mac to edit tags and sync.")
+                            .font(DenPodTheme.metaFont)
+                            .foregroundStyle(DenPodTheme.muted)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
 
                     if hasScheduledRemoval {
@@ -121,41 +126,63 @@ struct EditorialHeaderView: View {
 
     // MARK: - Tag editing
 
-    /// Whether the primary track's file is reachable for tag editing.
+    /// Whether the primary track has a local staged Mac file that can be
+    /// edited. Device-only tracks (no local staged source URL) are never
+    /// editable — the editor must never silently fall back to writing through
+    /// the mounted iPod volume (H6).
     private var canEditTags: Bool {
+        guard !store.isSyncing, !store.isSyncStarting else { return false }
         guard let track = model.selection.primaryTrack else { return false }
-        let root = store.monitor.connectedDevice?.mountURL
-        let source = store.sourceURL(for: track.contentHash)
-        return LibraryMedia.fileURL(for: track, deviceRoot: root, sourceURL: source) != nil
+        guard let source = store.sourceURL(for: track.contentHash) else { return false }
+        return FileManager.default.fileExists(atPath: source.path)
     }
 
-    /// Resolve the primary track's file and any batch tracks, then present the
-    /// sheet. For an album or artist selection the remaining tracks are passed
-    /// as a batch so one save updates the whole group.
+    /// Whether to show the calm "device-only" note beside the disabled edit
+    /// action: the selection has a primary track, it is not locally staged,
+    /// and no sync is in flight (during a sync the button is simply hidden).
+    private var showsDeviceOnlyEditNote: Bool {
+        guard !store.isSyncing, !store.isSyncStarting else { return false }
+        guard let track = model.selection.primaryTrack else { return false }
+        return store.sourceURL(for: track.contentHash) == nil
+    }
+
+    /// Resolve the primary track's local staged file and any batch tracks,
+    /// then present the sheet. Only local staged Mac files are resolved —
+    /// `deviceRoot` is never consulted, so a mounted iPod is never edited
+    /// in place (H6). For an album or artist selection the remaining tracks
+    /// are passed as a batch so one save updates the whole group.
     private func openTagEditor() {
+        guard !store.isSyncing, !store.isSyncStarting else { return }
         guard let primary = model.selection.primaryTrack else { return }
-        let root = store.monitor.connectedDevice?.mountURL
-        let source = store.sourceURL(for: primary.contentHash)
-        guard let fileURL = LibraryMedia.fileURL(for: primary, deviceRoot: root,
-                                                  sourceURL: source) else { return }
+        guard let source = store.sourceURL(for: primary.contentHash),
+              FileManager.default.fileExists(atPath: source.path) else { return }
+        let fileURL = source
 
         let others = model.selection.tracks.filter { $0.contentHash != primary.contentHash }
         var batchURLs: [ContentHash: URL] = [:]
+        var editableOthers: [Track] = []
         for track in others {
-            let trackSource = store.sourceURL(for: track.contentHash)
-            if let url = LibraryMedia.fileURL(for: track, deviceRoot: root,
-                                              sourceURL: trackSource) {
-                batchURLs[track.contentHash] = url
-            }
+            guard let trackSource = store.sourceURL(for: track.contentHash),
+                  FileManager.default.fileExists(atPath: trackSource.path) else { continue }
+            batchURLs[track.contentHash] = trackSource
+            editableOthers.append(track)
         }
+
+        // Collect every file URL that will be written so the store can
+        // re-hash and re-stage them after the save (H4 + H5).
+        var editedURLs = [fileURL]
+        editedURLs.append(contentsOf: batchURLs.values)
 
         tagEditorModel = TagEditorSheetModel(
             track: primary,
             fileURL: fileURL,
-            batchTracks: others,
+            batchTracks: editableOthers,
             batchFileURLs: batchURLs,
             onSaved: {
-                Task { await model.load(store: store) }
+                Task {
+                    await store.refreshEditedTracks(urls: editedURLs)
+                    await model.load(store: store)
+                }
             })
     }
 }

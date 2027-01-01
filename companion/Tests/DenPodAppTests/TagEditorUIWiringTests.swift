@@ -6,6 +6,7 @@
 // container built byte-by-byte, and audio-integrity assertions re-read the
 // file with `TagEditor.readTags` — the same public API the sheet uses.
 
+import AppKit
 import Foundation
 import XCTest
 @testable import DenPodApp
@@ -636,6 +637,291 @@ final class TagEditorUIWiringTests: XCTestCase {
         // The successful target should carry the cover.
         let snap = try TagEditor.readTags(from: targetURL)
         XCTAssertEqual(snap.coverImageData, cover)
+    }
+
+    // MARK: - H7: batch mode excludes per-track fields from the patch
+
+    func testBatchModeExcludesPerTrackFieldsFromPatch() async throws {
+        let url1 = try write(makeFLAC(comments: [("TITLE", "Song One"), ("ALBUM", "Alb"),
+                                                   ("TRACKNUMBER", "1/10")]),
+                             "batch-pertrack-1.flac")
+        let url2 = try write(makeFLAC(comments: [("TITLE", "Song Two"), ("ALBUM", "Alb"),
+                                                   ("TRACKNUMBER", "2/10")]),
+                             "batch-pertrack-2.flac")
+
+        let track1 = makeTrack(hashValue: 100, path: "Music/batch-pertrack-1.flac")
+        let track2 = makeTrack(hashValue: 101, path: "Music/batch-pertrack-2.flac")
+
+        let model = TagEditorSheetModel(
+            track: track1,
+            fileURL: url1,
+            batchTracks: [track2],
+            batchFileURLs: [track2.contentHash: url2]
+        )
+
+        await model.load()
+        guard case .loaded = model.phase else {
+            return XCTFail("expected .loaded, got \(model.phase)")
+        }
+
+        XCTAssertTrue(model.isBatchMode, "batch mode should be active with batch tracks")
+
+        // Try to change per-track fields — they must be excluded from the patch.
+        model.title = "Overwritten Title"
+        model.trackNumberText = "99"
+        model.discNumberText = "7"
+        model.genre = "Rock"
+
+        let patch = model.buildPatch()
+
+        XCTAssertNil(patch.title, "title must be excluded from batch patch (H7)")
+        XCTAssertNil(patch.trackNumber, "trackNumber must be excluded from batch patch (H7)")
+        XCTAssertNil(patch.trackTotal, "trackTotal must be excluded from batch patch (H7)")
+        XCTAssertNil(patch.discNumber, "discNumber must be excluded from batch patch (H7)")
+        XCTAssertNil(patch.discTotal, "discTotal must be excluded from batch patch (H7)")
+        XCTAssertEqual(patch.genre, "Rock", "genre should still be in the batch patch")
+    }
+
+    func testBatchModeSaveDoesNotOverwritePerTrackFields() async throws {
+        let url1 = try write(makeFLAC(comments: [("TITLE", "Song One"), ("ALBUM", "Alb"),
+                                                   ("TRACKNUMBER", "1/10"),
+                                                   ("DISCNUMBER", "1/2")]),
+                             "batch-save-1.flac")
+        let url2 = try write(makeFLAC(comments: [("TITLE", "Song Two"), ("ALBUM", "Alb"),
+                                                   ("TRACKNUMBER", "2/10"),
+                                                   ("DISCNUMBER", "1/2")]),
+                             "batch-save-2.flac")
+
+        let track1 = makeTrack(hashValue: 110, path: "Music/batch-save-1.flac")
+        let track2 = makeTrack(hashValue: 111, path: "Music/batch-save-2.flac")
+
+        let model = TagEditorSheetModel(
+            track: track1,
+            fileURL: url1,
+            batchTracks: [track2],
+            batchFileURLs: [track2.contentHash: url2]
+        )
+
+        await model.load()
+        guard case .loaded = model.phase else {
+            return XCTFail("expected .loaded, got \(model.phase)")
+        }
+
+        // Change only the genre (a shared field) and try to change title.
+        model.genre = "Jazz"
+        model.title = "Should Not Apply"
+
+        await model.save()
+        guard case .saved = model.phase else {
+            return XCTFail("expected .saved, got \(model.phase)")
+        }
+
+        // Both files should have the new genre but keep their original titles.
+        let snap1 = try TagEditor.readTags(from: url1)
+        let snap2 = try TagEditor.readTags(from: url2)
+
+        XCTAssertEqual(snap1.genre, "Jazz")
+        XCTAssertEqual(snap2.genre, "Jazz")
+        XCTAssertEqual(snap1.title, "Song One", "batch save must not overwrite title (H7)")
+        XCTAssertEqual(snap2.title, "Song Two", "batch save must not overwrite title (H7)")
+        XCTAssertEqual(snap1.trackNumber, 1, "batch save must not overwrite track number (H7)")
+        XCTAssertEqual(snap2.trackNumber, 2, "batch save must not overwrite track number (H7)")
+    }
+
+    func testSingleTrackModeIncludesPerTrackFieldsInPatch() async throws {
+        let url = try write(makeFLAC(), "single-pertrack.flac")
+        let track = makeTrack(hashValue: 120, path: "Music/single-pertrack.flac")
+
+        let model = TagEditorSheetModel(track: track, fileURL: url)
+        await model.load()
+        guard case .loaded = model.phase else {
+            return XCTFail("expected .loaded, got \(model.phase)")
+        }
+
+        XCTAssertFalse(model.isBatchMode, "single track should not be batch mode")
+
+        model.title = "New Title"
+        model.trackNumberText = "5"
+
+        let patch = model.buildPatch()
+        XCTAssertEqual(patch.title, "New Title", "title should be in single-track patch")
+        XCTAssertEqual(patch.trackNumber, 5, "trackNumber should be in single-track patch")
+    }
+
+    // MARK: - M6: inline numeric validation
+
+    func testInvalidNumericInputIsRejectedInline() async throws {
+        let url = try write(makeFLAC(), "validation-test.flac")
+        let track = makeTrack(hashValue: 130, path: "Music/validation-test.flac")
+
+        let model = TagEditorSheetModel(track: track, fileURL: url)
+        await model.load()
+        guard case .loaded = model.phase else {
+            return XCTFail("expected .loaded, got \(model.phase)")
+        }
+
+        // Non-numeric input.
+        model.yearText = "abc"
+        XCTAssertNotNil(model.yearError, "non-numeric year should produce an error")
+        XCTAssertTrue(model.hasValidationErrors)
+        XCTAssertFalse(model.canSave, "Save must be disabled with validation errors (M6)")
+
+        // Out-of-range input.
+        model.yearText = "20245"
+        XCTAssertNotNil(model.yearError, "out-of-range year should produce an error")
+        XCTAssertFalse(model.canSave, "Save must be disabled with validation errors (M6)")
+
+        // Valid input clears the error.
+        model.yearText = "2024"
+        XCTAssertNil(model.yearError)
+        XCTAssertFalse(model.hasValidationErrors)
+        XCTAssertTrue(model.canSave)
+    }
+
+    func testInvalidTrackNumberIsRejectedInline() async throws {
+        let url = try write(makeFLAC(), "validation-track.flac")
+        let track = makeTrack(hashValue: 131, path: "Music/validation-track.flac")
+
+        let model = TagEditorSheetModel(track: track, fileURL: url)
+        await model.load()
+        guard case .loaded = model.phase else {
+            return XCTFail("expected .loaded, got \(model.phase)")
+        }
+
+        model.trackNumberText = "abc"
+        XCTAssertNotNil(model.trackNumberError)
+        XCTAssertFalse(model.canSave)
+
+        model.trackNumberText = "0"
+        XCTAssertNotNil(model.trackNumberError, "track number 0 is out of range 1...999")
+        XCTAssertFalse(model.canSave)
+
+        model.trackNumberText = "1000"
+        XCTAssertNotNil(model.trackNumberError, "track number 1000 is out of range 1...999")
+        XCTAssertFalse(model.canSave)
+
+        model.trackNumberText = "5"
+        XCTAssertNil(model.trackNumberError)
+        XCTAssertTrue(model.canSave)
+    }
+
+    func testUnparseableNumericDoesNotClearTag() async throws {
+        // M6: the old code returned 0 for unparseable input, which cleared the
+        // tag. The new code returns nil (unchanged) and blocks Save via
+        // validation. This test proves buildPatch never emits a clearing value
+        // for garbage input.
+        let url = try write(makeFLAC(comments: [("TITLE", "T"), ("DATE", "2020")]),
+                             "unparseable-test.flac")
+        let track = makeTrack(hashValue: 132, path: "Music/unparseable-test.flac")
+
+        let model = TagEditorSheetModel(track: track, fileURL: url)
+        await model.load()
+        guard case .loaded = model.phase else {
+            return XCTFail("expected .loaded, got \(model.phase)")
+        }
+
+        XCTAssertEqual(model.yearText, "2020")
+
+        // Garbage input — buildPatch must NOT emit 0 (which would clear).
+        model.yearText = "not-a-number"
+        let patch = model.buildPatch()
+        XCTAssertNil(patch.year, "unparseable year must be nil (unchanged), not 0 (cleared) (M6)")
+
+        // Empty input — buildPatch MUST emit 0 (explicit clear).
+        model.yearText = ""
+        let clearPatch = model.buildPatch()
+        XCTAssertEqual(clearPatch.year, 0, "empty year must emit 0 (explicit clear)")
+    }
+
+    func testEmptyNumericFieldClearsTag() async throws {
+        let url = try write(makeFLAC(comments: [("TITLE", "T"), ("DATE", "2020"),
+                                                   ("TRACKNUMBER", "3/10")]),
+                             "empty-clears.flac")
+        let track = makeTrack(hashValue: 133, path: "Music/empty-clears.flac")
+
+        let model = TagEditorSheetModel(track: track, fileURL: url)
+        await model.load()
+        guard case .loaded = model.phase else {
+            return XCTFail("expected .loaded, got \(model.phase)")
+        }
+
+        // Emptying a field is an explicit clear, not a validation error.
+        model.yearText = ""
+        XCTAssertNil(model.yearError, "empty field is valid (means clear)")
+        XCTAssertTrue(model.canSave)
+
+        await model.save()
+        guard case .saved = model.phase else {
+            return XCTFail("expected .saved, got \(model.phase)")
+        }
+
+        let snapshot = try TagEditor.readTags(from: url)
+        XCTAssertNil(snapshot.year, "cleared year should read back as absent")
+    }
+
+    // MARK: - H4/H5: LibraryCatalog cache invalidation
+
+    func testLibraryCatalogInvalidateEvictsStaleFacts() async {
+        let catalog = LibraryCatalog(factsCapacity: 16, artworkCapacity: 4)
+        let hashA = hash(200)
+        let hashB = hash(201)
+
+        let factsA = TrackFacts(
+            metadata: TrackMetadata(title: "Title A", artist: "Artist A", album: "Album A"),
+            bitrateKbps: 320
+        )
+        let factsB = TrackFacts(
+            metadata: TrackMetadata(title: "Title B", artist: "Artist B", album: "Album B"),
+            bitrateKbps: 256
+        )
+
+        catalog.storeFacts(factsA, for: hashA)
+        catalog.storeFacts(factsB, for: hashB)
+
+        XCTAssertEqual(catalog.factsCount, 2)
+        XCTAssertNotNil(catalog.cachedFacts(for: hashA))
+        XCTAssertNotNil(catalog.cachedFacts(for: hashB))
+
+        // Invalidate one hash — only that entry is evicted.
+        catalog.invalidate(contentHash: hashA)
+        XCTAssertNil(catalog.cachedFacts(for: hashA), "invalidated hash should be evicted")
+        XCTAssertNotNil(catalog.cachedFacts(for: hashB), "other hashes should survive")
+        XCTAssertEqual(catalog.factsCount, 1)
+
+        // invalidateAll clears everything.
+        catalog.invalidateAll()
+        XCTAssertEqual(catalog.factsCount, 0)
+        XCTAssertNil(catalog.cachedFacts(for: hashB))
+    }
+
+    func testLibraryCatalogInvalidateEvictsArtwork() async {
+        let catalog = LibraryCatalog(factsCapacity: 16, artworkCapacity: 4)
+        let hashA = hash(210)
+
+        let image = NSImage(size: NSSize(width: 4, height: 4))
+        catalog.storeArtwork(image, for: hashA)
+        XCTAssertNotNil(catalog.cachedArtwork(for: hashA))
+        XCTAssertEqual(catalog.artworkCount, 1)
+
+        catalog.invalidate(contentHash: hashA)
+        XCTAssertNil(catalog.cachedArtwork(for: hashA), "invalidated artwork should be evicted")
+        XCTAssertEqual(catalog.artworkCount, 0)
+    }
+
+    // MARK: - H8: History is searchable in place
+
+    func testHistorySupportsSearch() {
+        XCTAssertTrue(DenPodLibraryPresentation.supportsSearch(for: .history),
+                      "History must be searchable so ⌘F focuses its own field (H8)")
+        XCTAssertEqual(DenPodLibraryPresentation.searchPlaceholder(for: .history),
+                       "Search history")
+    }
+
+    func testNonSearchableSectionsRemainNonSearchable() {
+        XCTAssertFalse(DenPodLibraryPresentation.supportsSearch(for: .playlists))
+        XCTAssertFalse(DenPodLibraryPresentation.supportsSearch(for: .discover))
+        XCTAssertFalse(DenPodLibraryPresentation.supportsSearch(for: .settings))
+        XCTAssertFalse(DenPodLibraryPresentation.supportsSearch(for: .updatesAndRepair))
     }
 
     // MARK: - helpers

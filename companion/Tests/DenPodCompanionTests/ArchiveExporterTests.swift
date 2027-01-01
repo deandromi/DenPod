@@ -678,6 +678,85 @@ final class ArchiveExporterTests: XCTestCase {
         XCTAssertTrue(manifest.files.allSatisfy { !$0.path.hasPrefix("Audio/") })
     }
 
+    /// L14: in `.m3uRelativePathsOnly` mode, a vanished source file must be
+    /// counted as skipped rather than writing a broken path into the M3U.
+    func testM3URelativePathsOnlySkipsVanishedSource() throws {
+        let temp = try makeTempDirectory("m3u-vanished")
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let sources = temp.appendingPathComponent("sources", isDirectory: true)
+        try FileManager.default.createDirectory(at: sources, withIntermediateDirectories: true)
+        let present = try writeAudioFile(in: sources, name: "present.mp3")
+        let vanished = sources.appendingPathComponent("vanished.mp3")
+
+        let mixtape = MixtapeDocument(title: "T", sideA: [
+            MixtapeTrackSpec(title: "Here", artist: "A", durationSeconds: 60),
+            MixtapeTrackSpec(title: "Gone", artist: "A", durationSeconds: 60),
+        ])
+        let inputs = [
+            ArchiveTrackInput(sourceURL: present),
+            ArchiveTrackInput(sourceURL: vanished), // file does not exist
+        ]
+        let destination = temp.appendingPathComponent("archive", isDirectory: true)
+        let result = try ArchiveExporter().export(
+            mixtape: mixtape, tracks: inputs, to: destination,
+            options: ArchiveExportOptions(audioMode: .m3uRelativePathsOnly,
+                                          includePDFBooklet: false))
+
+        XCTAssertEqual(result.exportedTrackCount, 1)
+        XCTAssertEqual(result.skippedMissingAudioCount, 1)
+
+        // The M3U must not contain a path line for the vanished file.
+        let m3u = try String(contentsOf: result.m3uURL!, encoding: .utf8)
+        XCTAssertTrue(m3u.contains("Here"))
+        XCTAssertFalse(m3u.contains("Gone"))
+        XCTAssertFalse(m3u.contains("vanished.mp3"))
+
+        // The manifest marks the vanished track as missing audio.
+        let manifest = try decodeManifest(at: result.manifestURL!)
+        XCTAssertEqual(manifest.tracks[0].missingAudio, false)
+        XCTAssertEqual(manifest.tracks[1].missingAudio, true)
+        XCTAssertNil(manifest.tracks[1].file)
+    }
+
+    /// L14: in `.m3uRelativePathsOnly` mode, a symlinked source must be
+    /// counted as skipped rather than followed into the M3U.
+    func testM3URelativePathsOnlySkipsSymlinkedSource() throws {
+        let temp = try makeTempDirectory("m3u-symlink")
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let sources = temp.appendingPathComponent("sources", isDirectory: true)
+        try FileManager.default.createDirectory(at: sources, withIntermediateDirectories: true)
+        let real = try writeAudioFile(in: sources, name: "real.mp3")
+        let link = sources.appendingPathComponent("link.mp3")
+        try FileManager.default.createSymbolicLink(at: link,
+                                                   withDestinationURL: real)
+
+        let mixtape = MixtapeDocument(title: "T", sideA: [
+            MixtapeTrackSpec(title: "Real", artist: "A", durationSeconds: 60),
+            MixtapeTrackSpec(title: "Link", artist: "A", durationSeconds: 60),
+        ])
+        let inputs = [
+            ArchiveTrackInput(sourceURL: real),
+            ArchiveTrackInput(sourceURL: link),
+        ]
+        let destination = temp.appendingPathComponent("archive", isDirectory: true)
+        let result = try ArchiveExporter().export(
+            mixtape: mixtape, tracks: inputs, to: destination,
+            options: ArchiveExportOptions(audioMode: .m3uRelativePathsOnly,
+                                          includePDFBooklet: false))
+
+        XCTAssertEqual(result.exportedTrackCount, 1)
+        XCTAssertEqual(result.skippedMissingAudioCount, 1)
+
+        let m3u = try String(contentsOf: result.m3uURL!, encoding: .utf8)
+        XCTAssertTrue(m3u.contains("Real"))
+        XCTAssertFalse(m3u.contains("Link"))
+        XCTAssertFalse(m3u.contains("link.mp3"))
+
+        let manifest = try decodeManifest(at: result.manifestURL!)
+        XCTAssertEqual(manifest.tracks[0].missingAudio, false)
+        XCTAssertEqual(manifest.tracks[1].missingAudio, true)
+    }
+
     func testNoAudioModeWritesNoPlaylist() throws {
         let temp = try makeTempDirectory("noaudio")
         defer { try? FileManager.default.removeItem(at: temp) }

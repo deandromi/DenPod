@@ -63,7 +63,7 @@ public struct AudioCraftView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(DenPodTheme.canvas)
-        .task(id: store.libraryTracks) {
+        .task(id: "\(store.libraryTracks.count)-\(store.sonicDNAGeneration)") {
             // DJ2: readiness covers both metadata and cached DNA profiles.
             isLoadingLibrary = true
             let tracks = store.libraryTracks

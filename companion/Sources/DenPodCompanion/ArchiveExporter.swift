@@ -463,10 +463,15 @@ public struct ArchiveExporter: Sendable {
                 for sectionIndex in plan.sections.indices {
                     for trackIndex in plan.sections[sectionIndex].tracks.indices {
                         let track = plan.sections[sectionIndex].tracks[trackIndex]
-                        guard let source = track.sourceURL else {
+                        // L14: same usability bar as .copyAudio — a vanished
+                        // or symlinked source is counted as skipped rather
+                        // than writing a broken path into playlist.m3u.
+                        guard let source = track.sourceURL,
+                              Self.isUsableSourceFile(source) else {
                             plan.sections[sectionIndex].tracks[trackIndex].audioSkipped = true
                             plan.sections[sectionIndex].tracks[trackIndex].audioMarker =
-                                "no audio source"
+                                track.sourceURL == nil
+                                    ? "no audio source" : "audio not included"
                             skippedAudio += 1
                             continue
                         }

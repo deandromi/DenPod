@@ -166,7 +166,9 @@ public struct BatchAnalysisItem: Equatable, Sendable {
 
 /// The result for one track. `cached` marks an outcome served from
 /// `BatchLoudnessCache` without touching the audio file; `errorMessage`
-/// records a per-track failure without aborting the batch.
+/// records a per-track failure without aborting the batch; `cancelled`
+/// marks a track interrupted by the person pressing Cancel — it is never
+/// counted as a failure.
 public struct BatchTrackOutcome: Codable, Equatable, Sendable {
     public let contentHash: ContentHash
     public let profile: SonicDNAProfile?
@@ -174,16 +176,19 @@ public struct BatchTrackOutcome: Codable, Equatable, Sendable {
     public let peakLinear: Double?
     public let cached: Bool
     public let errorMessage: String?
+    public let cancelled: Bool
 
     public init(contentHash: ContentHash, profile: SonicDNAProfile? = nil,
                 replayGainTrackDB: Double? = nil, peakLinear: Double? = nil,
-                cached: Bool = false, errorMessage: String? = nil) {
+                cached: Bool = false, errorMessage: String? = nil,
+                cancelled: Bool = false) {
         self.contentHash = contentHash
         self.profile = profile
         self.replayGainTrackDB = replayGainTrackDB
         self.peakLinear = peakLinear
         self.cached = cached
         self.errorMessage = errorMessage
+        self.cancelled = cancelled
     }
 }
 
@@ -279,7 +284,8 @@ public struct BatchLoudnessCache: Sendable {
                                  profile: entry.outcome.profile,
                                  replayGainTrackDB: entry.outcome.replayGainTrackDB,
                                  peakLinear: entry.outcome.peakLinear,
-                                 cached: true)
+                                 cached: true,
+                                 cancelled: entry.outcome.cancelled)
     }
 
     /// Stores a successful outcome atomically. Failures are never cached: a
@@ -288,6 +294,7 @@ public struct BatchLoudnessCache: Sendable {
     /// with the caller and simply costs a re-analysis next time.
     public func store(_ outcome: BatchTrackOutcome, for item: BatchAnalysisItem) {
         guard outcome.errorMessage == nil,
+              !outcome.cancelled,
               outcome.contentHash == item.contentHash else { return }
         let entry = Entry(
             contentHash: item.contentHash.hex,
@@ -297,7 +304,8 @@ public struct BatchLoudnessCache: Sendable {
                                        profile: outcome.profile,
                                        replayGainTrackDB: outcome.replayGainTrackDB,
                                        peakLinear: outcome.peakLinear,
-                                       cached: false))
+                                       cached: false,
+                                       cancelled: false))
         do {
             try FileManager.default.createDirectory(
                 at: baseURL, withIntermediateDirectories: true)
@@ -551,7 +559,7 @@ public actor BatchSonicDNAAnalyzer {
             return outcome
         } catch is CancellationError {
             return BatchTrackOutcome(contentHash: item.contentHash,
-                                     errorMessage: "Cancelled")
+                                     cancelled: true)
         } catch {
             return BatchTrackOutcome(contentHash: item.contentHash,
                                      errorMessage: String(describing: error))
@@ -563,6 +571,9 @@ public actor BatchSonicDNAAnalyzer {
         completed += 1
         if outcome.cached {
             cachedHits += 1
+        } else if outcome.cancelled {
+            // Cancelled by the person — not a failure, not an analysis.
+            // The track simply did not finish; `failed` stays accurate.
         } else if outcome.errorMessage != nil {
             failed += 1
         } else {

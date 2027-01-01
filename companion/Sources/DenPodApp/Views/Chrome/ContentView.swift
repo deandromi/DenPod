@@ -37,7 +37,12 @@ public struct ContentView: View {
             }
         }
         .task(id: store.isShowingFirstInstall) {
-            if !store.isShowingFirstInstall { await store.refreshFromDevice() }
+            if !store.isShowingFirstInstall {
+                await store.refreshFromDevice()
+                // H8: resume a persisted .automatic Watch Folder at launch,
+                // without requiring the person to open the sheet first.
+                await store.loadWatchFolderState()
+            }
         }
     }
 
@@ -159,18 +164,24 @@ public struct ContentView: View {
             if let status = trimmedStatusMessage, status != statusBanner {
                 noticeRow(icon: "info.circle",
                           text: status,
-                          color: DenPodTheme.muted)
+                          color: DenPodTheme.muted) {
+                    store.statusMessage = nil
+                }
             }
             if let error = trimmedIndexError,
                trimmedStatusMessage?.contains(error) != true {
                 noticeRow(icon: "exclamationmark.triangle",
                           text: "Device index: \(error)",
-                          color: DenPodTheme.roomEmpty)
+                          color: DenPodTheme.roomEmpty) {
+                    store.indexWriteError = nil
+                }
             }
             if !store.lyricsWarnings.isEmpty {
                 noticeRow(icon: "exclamationmark.triangle",
                           text: "Lyrics: \(store.lyricsWarnings.denPodSummary)",
-                          color: DenPodTheme.roomEmpty)
+                          color: DenPodTheme.roomEmpty) {
+                    store.lyricsWarnings = []
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

@@ -41,7 +41,7 @@ extension CompanionStore {
             brightness: backlightBrightness,
             shuffle: smartShuffling,
             repeatMode: repeatMode,
-            volumeLimit: volumeLimitEnabled,
+            volumeLimitLevel: volumeLimitLevel,
             eqPreset: DeviceSettings.EQPreset(displayName: equalizerPreset),
             volume255: volume255,
             albumViewList: albumViewList,
@@ -90,7 +90,7 @@ extension CompanionStore {
         backlightBrightness = settings.brightness
         smartShuffling = settings.shuffle
         repeatMode = settings.repeatMode
-        volumeLimitEnabled = settings.volumeLimit
+        volumeLimitLevel = settings.volumeLimitLevel
         equalizerPreset = settings.eqPreset.displayName
         albumViewList = settings.albumViewList
         playerLayout = settings.playerLayout
@@ -136,7 +136,7 @@ extension CompanionStore {
         if !dirty.contains(.shuffle) { smartShuffling = settings.shuffle }
         if !dirty.contains(.repeatMode) { repeatMode = settings.repeatMode }
         if !dirty.contains(.volumeLimit) {
-            volumeLimitEnabled = settings.volumeLimit
+            volumeLimitLevel = settings.volumeLimitLevel
         }
         if !dirty.contains(.eqPreset) {
             equalizerPreset = settings.eqPreset.displayName

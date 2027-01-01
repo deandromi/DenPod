@@ -55,6 +55,12 @@ final class DiscoverAudioPlayer {
     private var speechDelegate: DiscoverSpeechDelegate?
     private var positionTask: Task<Void, Never>?
     private var generation = 0
+    /// M7: bumped whenever speech is interrupted so a stale
+    /// `didFinish` callback from a cancelled utterance cannot advance the
+    /// programme twice (the Radio Next double-skip).
+    private var speechGeneration = 0
+    /// The `speechGeneration` captured when the current utterance started.
+    private var activeSpeechGeneration = 0
     private var connectedFormat: AVAudioFormat?
     private var currentSampleRate = 44_100.0
     private var currentStartMS = 0.0
@@ -213,12 +219,19 @@ final class DiscoverAudioPlayer {
         }
         switch resumeTarget {
         case .file(let url, let title):
+            // M6: restart cleanly when resuming at the very end.
+            if durationMS > 0 && positionMS >= durationMS - 50 {
+                positionMS = 0
+            }
             start(url: url, startMS: positionMS, gainDB: activeGainDB, title: title)
         case .abSide:
             playAB()
         case .programmeSegment(let index):
             guard segments.indices.contains(index),
                   case .audio(let url, let title) = segments[index] else { return }
+            if durationMS > 0 && positionMS >= durationMS - 50 {
+                positionMS = 0
+            }
             start(url: url, startMS: positionMS, gainDB: 0, title: title)
             resumeTarget = .programmeSegment(index: index)
         case nil:
@@ -230,6 +243,7 @@ final class DiscoverAudioPlayer {
     /// same session; clears the programme walk.
     func stop() {
         generation += 1
+        speechGeneration += 1
         playerNode.stop()
         stopPositionUpdates()
         programmeActive = false
@@ -271,6 +285,13 @@ final class DiscoverAudioPlayer {
 
     func playAB() {
         guard let id = abActiveEditionID, let side = abSide(for: id) else { return }
+        // M6: pressing Play after the track ended restarts from the
+        // beginning instead of playing a single frame at the end. This
+        // happens before the URL guard so the position is always reset.
+        let sideDuration = Double(side.durationMS)
+        if sideDuration > 0 && positionMS >= sideDuration - 50 {
+            positionMS = 0
+        }
         guard let url = side.url else {
             lastError = "No local audio file on disk for “\(side.edition.label)”, so it can’t be played."
             return
@@ -278,7 +299,7 @@ final class DiscoverAudioPlayer {
         start(url: url, startMS: positionMS, gainDB: abGain(for: id),
               title: side.edition.label)
         resumeTarget = .abSide
-        durationMS = Double(side.durationMS)
+        durationMS = sideDuration
     }
 
     /// Switch editions mid-playback, keeping the same musical moment via
@@ -389,6 +410,7 @@ final class DiscoverAudioPlayer {
     func playProgramme(segments newSegments: [DiscoverAudioSegment],
                        spokenHost: Bool) {
         stop()
+        speechGeneration += 1
         segments = newSegments
         self.spokenHost = spokenHost
         segmentCursor = 0
@@ -419,6 +441,7 @@ final class DiscoverAudioPlayer {
                 positionMS = 0
                 durationMS = 0
                 resumeTarget = nil
+                activeSpeechGeneration = speechGeneration
                 synthesizer.speak(AVSpeechUtterance(string: trimmed))
                 return
             }
@@ -435,6 +458,7 @@ final class DiscoverAudioPlayer {
     func nextSegment() {
         guard programmeActive else { return }
         generation += 1
+        speechGeneration += 1
         playerNode.stop()
         stopPositionUpdates()
         synthesizer.stopSpeaking(at: .immediate)
@@ -455,6 +479,10 @@ final class DiscoverAudioPlayer {
 
     private func handleUtteranceFinished() {
         guard programmeActive, isPlaying, !isPaused else { return }
+        // M7: ignore a stale didFinish from an utterance that was cancelled
+        // by stop()/nextSegment()/playProgramme() — its generation no longer
+        // matches, so advancing now would double-skip.
+        guard activeSpeechGeneration == speechGeneration else { return }
         advanceProgramme()
     }
 }

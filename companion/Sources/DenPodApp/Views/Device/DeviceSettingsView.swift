@@ -120,8 +120,15 @@ public struct DeviceSettingsView: View {
                     }
 
                     settingRow("Volume limit",
-                               detail: "Caps maximum headphone output level. The settings file carries the firmware's Off/On flag (byte 12 accepts only 0 or 1); the iPod's own settings row offers the finer levels.") {
-                        toggle("Volume limit", isOn: volumeLimitBinding(for: store))
+                               detail: "Caps maximum headphone output at Off, 60%, 70%, 80%, 85% or 90%. Written to settings.bin byte 12 as one of the firmware's six levels, and read back from the iPod's own settings log.") {
+                        Picker("Volume limit", selection: volumeLimitLevelBinding(for: store)) {
+                            ForEach(DeviceSettings.VolumeLimitLevel.orderedCases, id: \.self) { level in
+                                Text(level.displayName).tag(level)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .frame(width: 150)
                     }
 
                     settingRow("Playback speed",
@@ -567,11 +574,12 @@ public struct DeviceSettingsView: View {
         )
     }
 
-    private func volumeLimitBinding(for store: CompanionStore) -> Binding<Bool> {
+    private func volumeLimitLevelBinding(for store: CompanionStore)
+        -> Binding<DeviceSettings.VolumeLimitLevel> {
         Binding(
-            get: { store.volumeLimitEnabled },
+            get: { store.volumeLimitLevel },
             set: {
-                store.volumeLimitEnabled = $0
+                store.volumeLimitLevel = $0
                 store.markSettingsChanged()
             }
         )

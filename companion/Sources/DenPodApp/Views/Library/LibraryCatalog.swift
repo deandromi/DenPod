@@ -65,6 +65,11 @@ final class LRUCache<Key: Hashable, Value> {
         }
     }
 
+    func removeValue(forKey key: Key) {
+        guard let node = storage.removeValue(forKey: key) else { return }
+        detach(node)
+    }
+
     func removeAll() {
         storage.removeAll()
         head = nil
@@ -125,6 +130,22 @@ final class LibraryCatalog {
     func reset() {
         factsCache.removeAll()
         artworkCache.removeAll()
+    }
+
+    /// Evict every cached entry for one content hash — facts and artwork.
+    ///
+    /// Called after a tag edit rewrites a staged file: the old hash's cached
+    /// facts describe bytes that no longer exist, and the new hash must not
+    /// inherit a stale entry either.
+    public func invalidate(contentHash: ContentHash) {
+        factsCache.removeValue(forKey: contentHash)
+        artworkCache.removeValue(forKey: contentHash)
+    }
+
+    /// Evict every cached entry. Called when the staged library changes in a
+    /// way that could affect any track (bulk tag edits, re-imports).
+    public func invalidateAll() {
+        reset()
     }
 
     func cachedFacts(for hash: ContentHash) -> TrackFacts? {

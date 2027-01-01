@@ -90,7 +90,64 @@ final class TagEditorSheetModel: Identifiable {
         return false
     }
 
+    // MARK: - Batch mode and validation (H7 + M6)
+
+    /// True when this save also applies to other tracks. In batch mode the
+    /// per-track fields (Title, Track Number/Total, Disc Number/Total) are
+    /// excluded from the patch entirely — editing an album must never
+    /// overwrite every song's title or track number (H7).
+    var isBatchMode: Bool { !batchTracks.isEmpty }
+
+    /// Inline validation for one numeric field. Empty text is always valid —
+    /// it means "clear this tag" on save. Non-numeric or out-of-range text
+    /// returns a calm error message and disables Save (M6).
+    func numericError(for text: String, range: ClosedRange<Int>,
+                      label: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard let value = Int(trimmed) else {
+            return "\(label) must be a number."
+        }
+        guard range.contains(value) else {
+            return "\(label) must be \(range.lowerBound)–\(range.upperBound)."
+        }
+        return nil
+    }
+
+    var yearError: String? {
+        numericError(for: yearText, range: 1...9999, label: "Year")
+    }
+    var trackNumberError: String? {
+        numericError(for: trackNumberText, range: 1...999, label: "Track number")
+    }
+    var trackTotalError: String? {
+        numericError(for: trackTotalText, range: 1...999, label: "Track total")
+    }
+    var discNumberError: String? {
+        numericError(for: discNumberText, range: 1...999, label: "Disc number")
+    }
+    var discTotalError: String? {
+        numericError(for: discTotalText, range: 1...999, label: "Disc total")
+    }
+
+    /// Every current validation error, in field order. Per-track numeric
+    /// fields are skipped in batch mode — they are excluded from the patch.
+    var validationErrors: [String] {
+        var errors: [String] = []
+        if let e = yearError { errors.append(e) }
+        if !isBatchMode {
+            if let e = trackNumberError { errors.append(e) }
+            if let e = trackTotalError { errors.append(e) }
+            if let e = discNumberError { errors.append(e) }
+            if let e = discTotalError { errors.append(e) }
+        }
+        return errors
+    }
+
+    var hasValidationErrors: Bool { !validationErrors.isEmpty }
+
     var canSave: Bool {
+        if hasValidationErrors { return false }
         if case .loaded = phase { return true }
         if case .failed = phase { return snapshot != nil }
         if case .saved = phase { return true }
@@ -189,8 +246,13 @@ final class TagEditorSheetModel: Identifiable {
     /// untouched; a non-nil string replaces it (empty clears); a non-nil number
     /// replaces it, and a number outside 1...999 (year 1...9999) is treated as
     /// absent — so sending `0` clears a number field.
+    ///
+    /// In batch mode (`isBatchMode`) the per-track fields — Title, Track
+    /// Number/Total, Disc Number/Total — are always `nil` in the patch, so a
+    /// batch save can never overwrite every song's title or track number (H7).
     func buildPatch() -> TrackTagPatch {
         let snap = snapshot
+        let batch = isBatchMode
 
         /// Returns `nil` when the field is unchanged (→ untouched in the
         /// patch), else the raw string (empty clears the tag).
@@ -200,14 +262,17 @@ final class TagEditorSheetModel: Identifiable {
             return current
         }
 
-        /// Returns `nil` when unchanged (→ untouched), `0` when cleared or
-        /// unparseable (→ `saneNumber` rejects it → the tag is cleared), else
-        /// the parsed number.
+        /// Returns `nil` when unchanged (→ untouched), `0` when explicitly
+        /// cleared (→ `saneNumber` rejects it → the tag is cleared), else the
+        /// parsed number. Unparseable text returns `nil` (unchanged) rather
+        /// than `0` (cleared) — the inline validation prevents saving in that
+        /// state, and this is the second line of defence (M6).
         func number(_ current: String, _ original: Int?) -> Int? {
             let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed == (original.map(String.init) ?? "") { return nil }
             if trimmed.isEmpty { return 0 }
-            return Int(trimmed) ?? 0
+            guard let value = Int(trimmed) else { return nil }
+            return value
         }
 
         let coverData: Data?
@@ -230,16 +295,16 @@ final class TagEditorSheetModel: Identifiable {
         let creditsChanged = credits != (snap?.credits ?? [])
 
         return TrackTagPatch(
-            title: text(title, snap?.title),
+            title: batch ? nil : text(title, snap?.title),
             artist: text(artist, snap?.artist),
             album: text(album, snap?.album),
             albumArtist: text(albumArtist, snap?.albumArtist),
             genre: text(genre, snap?.genre),
             year: number(yearText, snap?.year),
-            trackNumber: number(trackNumberText, snap?.trackNumber),
-            trackTotal: number(trackTotalText, snap?.trackTotal),
-            discNumber: number(discNumberText, snap?.discNumber),
-            discTotal: number(discTotalText, snap?.discTotal),
+            trackNumber: batch ? nil : number(trackNumberText, snap?.trackNumber),
+            trackTotal: batch ? nil : number(trackTotalText, snap?.trackTotal),
+            discNumber: batch ? nil : number(discNumberText, snap?.discNumber),
+            discTotal: batch ? nil : number(discTotalText, snap?.discTotal),
             composer: text(composer, snap?.composer),
             comment: text(comment, snap?.comment),
             coverImageData: coverData,
@@ -401,7 +466,14 @@ struct TagEditorSheet: View {
             sectionHeading("Tags")
 
             VStack(alignment: .leading, spacing: 14) {
-                fieldRow("Title", text: $model.title)
+                // H7: in batch mode the per-track fields are shown as muted
+                // labels, not editable fields — a batch save must never
+                // overwrite every song's title or track number.
+                if model.isBatchMode {
+                    perTrackLabelRow("Title")
+                } else {
+                    fieldRow("Title", text: $model.title)
+                }
                 fieldRow("Artist", text: $model.artist)
                 fieldRow("Album", text: $model.album)
                 fieldRow("Album Artist", text: $model.albumArtist)
@@ -409,11 +481,23 @@ struct TagEditorSheet: View {
                 fieldRow("Composer", text: $model.composer)
 
                 HStack(spacing: 16) {
-                    numberField("Year", text: $model.yearText)
-                    numberField("Track", text: $model.trackNumberText)
-                    numberField("of", text: $model.trackTotalText)
-                    numberField("Disc", text: $model.discNumberText)
-                    numberField("of", text: $model.discTotalText)
+                    numberField("Year", text: $model.yearText,
+                                error: model.yearError)
+                    if model.isBatchMode {
+                        perTrackNumberLabel("Track")
+                        perTrackNumberLabel("of")
+                        perTrackNumberLabel("Disc")
+                        perTrackNumberLabel("of")
+                    } else {
+                        numberField("Track", text: $model.trackNumberText,
+                                    error: model.trackNumberError)
+                        numberField("of", text: $model.trackTotalText,
+                                    error: model.trackTotalError)
+                        numberField("Disc", text: $model.discNumberText,
+                                    error: model.discNumberError)
+                        numberField("of", text: $model.discTotalText,
+                                    error: model.discTotalError)
+                    }
                 }
 
                 fieldRow("Comment", text: $model.comment)
@@ -454,24 +538,65 @@ struct TagEditorSheet: View {
         }
     }
 
-    private func numberField(_ label: String, text: Binding<String>) -> some View {
+    /// A muted read-only row shown in place of a per-track field during a
+    /// batch edit (H7). The field is excluded from the patch entirely.
+    private func perTrackLabelRow(_ label: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(label)
+                .font(DenPodTheme.metaFont)
+                .foregroundStyle(DenPodTheme.muted)
+                .frame(width: 100, alignment: .trailing)
+            Text("Per-track field (edit single track)")
+                .font(DenPodTheme.metaFont)
+                .foregroundStyle(DenPodTheme.muted.opacity(0.7))
+                .italic()
+        }
+    }
+
+    /// The compact numeric-row variant of `perTrackLabelRow`.
+    private func perTrackNumberLabel(_ label: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             Text(label)
                 .font(DenPodTheme.metaFont)
                 .foregroundStyle(DenPodTheme.muted)
-            TextField("", text: text)
-                .textFieldStyle(.plain)
-                .font(DenPodTheme.infoFont)
-                .foregroundStyle(DenPodTheme.ink)
+            Text("—")
+                .font(DenPodTheme.metaFont)
+                .foregroundStyle(DenPodTheme.muted.opacity(0.5))
                 .frame(width: 48)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 5)
-                .background(DenPodTheme.surface)
-                .overlay {
-                    Rectangle()
-                        .stroke(DenPodTheme.hairline, lineWidth: 1)
-                }
+        }
+        .help("Per-track field (edit single track)")
+    }
+
+    private func numberField(_ label: String, text: Binding<String>,
+                             error: String? = nil) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(label)
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+                TextField("", text: text)
+                    .textFieldStyle(.plain)
+                    .font(DenPodTheme.infoFont)
+                    .foregroundStyle(DenPodTheme.ink)
+                    .frame(width: 48)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 5)
+                    .background(DenPodTheme.surface)
+                    .overlay {
+                        Rectangle()
+                            .stroke(error != nil
+                                ? DenPodTheme.roomEmpty
+                                : DenPodTheme.hairline,
+                                lineWidth: 1)
+                    }
+            }
+            if let error {
+                Text(error)
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.roomEmpty)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 

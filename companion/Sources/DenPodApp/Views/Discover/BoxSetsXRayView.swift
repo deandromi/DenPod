@@ -31,6 +31,7 @@ struct BoxSetsXRayView: View {
     let isLoadingLibrary: Bool
 
     private let boxSetStore = DigitalBoxSetStore()
+    private let xRayStore = MusicalXRayStore()
 
     @State private var subsection: Subsection = .boxSets
     @State private var boxSets: [DigitalBoxSet] = []
@@ -82,6 +83,7 @@ struct BoxSetsXRayView: View {
         .background(DenPodTheme.canvas)
         .task {
             reloadBoxSets()
+            creditRecords = xRayStore.loadAll()
         }
         .task(id: infos.count) {
             ensureCreditTrackSelection()
@@ -563,6 +565,11 @@ struct BoxSetsXRayView: View {
         statusMessage = outcome.message
         guard let addedPerson = outcome.addedPerson else { return }
         creditRecords = outcome.records
+        do {
+            try xRayStore.save(outcome.records)
+        } catch {
+            statusMessage = "Couldn’t save the credit: \(error.localizedDescription)"
+        }
         creditPerson = ""
         creditDetail = ""
         if selectedPerson == nil {

@@ -514,6 +514,74 @@ final class BatchSonicDNAAnalyzerTests: XCTestCase {
         XCTAssertLessThan(totalStarts, items.count)
     }
 
+    // MARK: - regression: cancelled tracks are not failures (M4)
+
+    /// When the person cancels a batch, tracks interrupted mid-analysis must
+    /// NOT be counted as failures. The `failed` count reports genuine errors
+    /// only; cancelled tracks are simply unfinished.
+    func testCancelledBatchReportsZeroFailed() async throws {
+        let root = try temporaryDirectory("cancel-not-failed")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // Each item polls the cancellation token and throws CancellationError
+        // when cancelled — mirroring how SonicDNA.analyse behaves.
+        let closure: BatchSonicDNAAnalyzer.AnalyzerClosure = { item, cancelled in
+            for _ in 0..<50 {
+                if cancelled() { throw CancellationError() }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            return BatchTrackOutcome(contentHash: item.contentHash, profile: nil,
+                                     replayGainTrackDB: 0, peakLinear: 1, cached: false)
+        }
+        let analyzer = BatchSonicDNAAnalyzer(cache: makeCache(root: root),
+                                             budget: .balanced,
+                                             analyzer: closure)
+        let items = makeSyntheticItems(count: 10, root: root)
+
+        let runTask = Task { await analyzer.run(items: items) }
+        let started = await waitUntil(analyzer) { $0.completed >= 1 }
+        XCTAssertTrue(started.isRunning, "batch did not start")
+
+        await analyzer.cancel()
+
+        let outcomes = await awaitWithTimeout({ await runTask.value }, seconds: 15)
+        let finished = try XCTUnwrap(outcomes, "cancelled batch did not finish")
+
+        // Every returned outcome that was interrupted must be marked
+        // cancelled, not failed.
+        for outcome in finished {
+            if outcome.cancelled {
+                XCTAssertNil(outcome.errorMessage,
+                             "cancelled outcome must not carry an error message")
+            }
+        }
+
+        let final = await analyzer.snapshot()
+        XCTAssertTrue(final.isCancelled)
+        XCTAssertEqual(final.failed, 0,
+                       "cancelled tracks must NOT be counted as failed")
+        XCTAssertLessThan(final.completed, items.count,
+                          "cancel must stop before every item completes")
+    }
+
+    /// A cancelled outcome carries `cancelled: true` and no error message,
+    /// and the cache refuses to store it.
+    func testCancelledOutcomeIsNotCached() async throws {
+        let root = try temporaryDirectory("cancel-not-cached")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cache = makeCache(root: root)
+        let item = makeSyntheticItems(count: 1, root: root)[0]
+
+        let cancelled = BatchTrackOutcome(contentHash: item.contentHash,
+                                          cancelled: true)
+        XCTAssertTrue(cancelled.cancelled)
+        XCTAssertNil(cancelled.errorMessage)
+
+        cache.store(cancelled, for: item)
+        XCTAssertNil(cache.outcome(for: item),
+                     "cancelled outcomes must never be cached")
+    }
+
     // MARK: - error resilience
 
     func testErrorResilienceKeepsBatchGoing() async throws {

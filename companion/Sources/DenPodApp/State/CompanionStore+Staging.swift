@@ -342,12 +342,21 @@ extension CompanionStore {
                               sampleRate: facts.sampleRate,
                               bitDepth: facts.bitDepth,
                               kind: kind)
+            // M10: insert the record and append the order BEFORE any await,
+            // so a concurrent import can never append the same ContentHash
+            // twice to stagedOrder. The lyrics are prepared after the insert
+            // and set onto the record in place.
             stagedRecords[facts.hash] = StagedTrack(
                 track: track,
                 sourceURL: url,
                 channels: facts.channels,
-                lyrics: await prepareLyrics(for: url))
+                lyrics: nil)
             stagedOrder.append(facts.hash)
+            let lyrics = await prepareLyrics(for: url)
+            if Task.isCancelled { break }
+            if let lyrics {
+                setStagedLyrics(lyrics, for: facts.hash)
+            }
             added += 1
         }
 
@@ -376,6 +385,100 @@ extension CompanionStore {
         if selectedTrackID == id.hex {
             selectedTrackID = nil
         }
+        recomputePlan()
+    }
+
+    /// Re-hash, re-stage and invalidate caches after the Tag Editor rewrites
+    /// staged files (H4 + H5).
+    ///
+    /// For each edited file URL, finds the matching `stagedRecords` entry by
+    /// `sourceURL.standardizedFileURL`, re-runs `AudioInspection.inspect(url:)`
+    /// off the main actor to compute the NEW `ContentHash`, new size and
+    /// metadata, then replaces the `StagedTrack` under the new hash —
+    /// preserving its exact position in `stagedOrder`, playlist references
+    /// (which are path-based and unchanged), and staged lyrics. The old hash
+    /// entry is removed. Both old and new hashes are evicted from
+    /// `LibraryCatalog.shared` and `fetchedCovers` so no view reads stale
+    /// facts or artwork. Finally the plan is recomputed.
+    ///
+    /// Observation: `stagedRecords` and `stagedOrder` are `@Observable` store
+    /// properties, so mutating them here is what re-renders every view that
+    /// reads the staged library — no separate generation counter is needed.
+    public func refreshEditedTracks(urls: [URL]) async {
+        guard !urls.isEmpty else { return }
+        guard !isSyncing, !isSyncStarting else {
+            statusMessage = "Wait for the current sync to finish."
+            return
+        }
+
+        var changed = false
+
+        for url in urls {
+            if Task.isCancelled { break }
+            let standardizedURL = url.standardizedFileURL
+
+            // Find the staged record whose Mac source is this file.
+            guard let (oldHash, record) = stagedRecords.first(where: {
+                $0.value.sourceURL.standardizedFileURL == standardizedURL
+            }) else { continue }
+
+            // Re-inspect off the main actor to compute the new content hash,
+            // byte size, format, rate, depth and channel count.
+            guard let facts = await AudioInspection.inspect(standardizedURL) else {
+                continue
+            }
+            if Task.isCancelled { break }
+            let newHash = facts.hash
+
+            let updatedTrack = Track(
+                contentHash: newHash,
+                path: record.track.path,
+                bytes: facts.bytes,
+                format: facts.format,
+                sampleRate: facts.sampleRate,
+                bitDepth: facts.bitDepth,
+                kind: record.track.kind
+            )
+
+            if newHash == oldHash {
+                // Same bytes — refresh size and technical facts in place.
+                stagedRecords[oldHash] = StagedTrack(
+                    track: updatedTrack,
+                    sourceURL: record.sourceURL,
+                    channels: facts.channels,
+                    lyrics: record.lyrics
+                )
+            } else {
+                // Hash changed — re-key the record, preserving the exact
+                // position in stagedOrder. Playlist references are path-based
+                // and the path is unchanged, so they need no rewrite.
+                if let index = stagedOrder.firstIndex(of: oldHash) {
+                    stagedOrder[index] = newHash
+                }
+                stagedRecords.removeValue(forKey: oldHash)
+                stagedRecords[newHash] = StagedTrack(
+                    track: updatedTrack,
+                    sourceURL: record.sourceURL,
+                    channels: facts.channels,
+                    lyrics: record.lyrics
+                )
+
+                // Evict both old and new hashes from every cache so no view
+                // reads facts or artwork computed from the pre-edit bytes.
+                LibraryCatalog.shared.invalidate(contentHash: oldHash)
+                LibraryCatalog.shared.invalidate(contentHash: newHash)
+                fetchedCovers.removeValue(forKey: oldHash)
+                fetchedCovers.removeValue(forKey: newHash)
+
+                // Keep the store-level selection pointing at the live hash.
+                if selectedTrackID == oldHash.hex {
+                    selectedTrackID = newHash.hex
+                }
+            }
+            changed = true
+        }
+
+        guard changed, !Task.isCancelled else { return }
         recomputePlan()
     }
     internal static func plannedDestinationExtension(

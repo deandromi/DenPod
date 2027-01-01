@@ -47,7 +47,7 @@ public struct LibraryArchaeologyView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(DenPodTheme.canvas)
-        .task(id: store.libraryTracks) {
+        .task(id: "\(store.libraryTracks.count)-\(store.sonicDNAGeneration)") {
             await loadLibrary()
         }
     }
@@ -296,19 +296,25 @@ public struct LibraryArchaeologyView: View {
         fixResultMessage = nil
         let actions = fixActions
 
-        let (succeeded, failed) = await Task.detached(priority: .userInitiated) {
-            () -> (Int, Int) in
+        let (succeeded, failed, editedURLs) = await Task.detached(priority: .userInitiated) {
+            () -> (Int, Int, [URL]) in
             var ok = 0
             var fail = 0
+            var urls: [URL] = []
             for action in actions {
                 do {
                     _ = try TagEditor.apply(action)
                     ok += 1
+                    switch action {
+                    case .propagateCover(_, let targetURL, _, _, _, _),
+                         .normalizeDiscNumbering(_, let targetURL, _, _, _, _):
+                        urls.append(targetURL)
+                    }
                 } catch {
                     fail += 1
                 }
             }
-            return (ok, fail)
+            return (ok, fail, urls)
         }.value
 
         guard !Task.isCancelled else {
@@ -316,14 +322,20 @@ public struct LibraryArchaeologyView: View {
             return
         }
 
+        // H4/H5/H10: re-hash, re-stage and invalidate LibraryCatalog caches
+        // for every repaired file, then reload fresh metadata before re-scanning.
+        if !editedURLs.isEmpty {
+            await store.refreshEditedTracks(urls: editedURLs)
+        }
+        await loadLibrary()
+
         isApplyingFixes = false
         if failed == 0 {
             fixResultMessage = "\(succeeded) repair\(succeeded == 1 ? "" : "s") applied — audio bytes verified identical. Re-scanning…"
         } else {
             fixResultMessage = "\(succeeded) applied, \(failed) failed. Re-scanning…"
         }
-        fixActions = []
-        // Re-scan so the report reflects the repaired files.
+        // Re-scan on the freshly loaded infos so the report reflects the repairs.
         scan()
     }
 

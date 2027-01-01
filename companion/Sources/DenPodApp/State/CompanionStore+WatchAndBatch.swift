@@ -89,6 +89,9 @@ extension CompanionStore {
             }.value
             watchFolderConfig = config
             watchInboxURLs = []
+            watchInboxSnapshot = nil
+            watchRemovedPaths = []
+            watchIgnoredCount = 0
             watchFolderStatus = nil
             watchFolderMonitor = nil
             watchFolderMonitorPath = nil
@@ -141,7 +144,7 @@ extension CompanionStore {
             watchFolderStatus = "Choose a folder to scan first."
             return
         }
-        guard !isScanningWatchFolder else { return }
+        guard !isScanningWatchFolder, !isImportingWatchInbox else { return }
         isScanningWatchFolder = true
         defer { isScanningWatchFolder = false }
         let monitor = monitorForWatchFolder(config: config)
@@ -149,8 +152,7 @@ extension CompanionStore {
             let diff = try await Task.detached(priority: .utility) {
                 try monitor.scanNow()
             }.value
-            watchInboxURLs = (diff.added + diff.modified)
-                .sorted { $0.path < $1.path }
+            applyWatchDiff(diff)
             var updated = config
             updated.lastScanDate = Date()
             let scanned = updated
@@ -159,26 +161,50 @@ extension CompanionStore {
             try? await Task.detached(priority: .utility) {
                 try WatchFolderConfigStore(baseURL: base).save(scanned)
             }.value
-            watchFolderStatus = diff.hasChanges
-                ? "\(watchInboxURLs.count) new or changed track"
-                    + (watchInboxURLs.count == 1 ? "" : "s") + " found."
-                : "No changes since the last scan."
         } catch {
             watchFolderStatus = "The watch folder could not be scanned: "
                 + error.localizedDescription
         }
     }
 
-    /// Stage the inbox tracks into the Mac library and commit the scanned
-    /// snapshot, so the next scan diffs against what was imported. Runs only
-    /// from the person's explicit press; the iPod is never written here.
+    /// Apply one scan diff to the observable inbox state: the URLs, the exact
+    /// snapshot that produced them, the removed paths and the ignored count.
+    /// Both the manual scan and the automatic watcher funnel through here so
+    /// the inbox always carries the snapshot that produced its URLs.
+    private func applyWatchDiff(_ diff: WatchFolderScanDiff) {
+        watchInboxURLs = (diff.added + diff.modified)
+            .sorted { $0.path < $1.path }
+        watchInboxSnapshot = diff.snapshot
+        watchRemovedPaths = diff.removedRelativePaths
+        watchIgnoredCount = diff.ignoredCount
+        watchFolderStatus = diff.hasChanges
+            ? "\(watchInboxURLs.count) new or changed track"
+                + (watchInboxURLs.count == 1 ? "" : "s") + " found."
+            : "No changes since the last scan."
+    }
+
+    /// Stage the inbox tracks into the Mac library and commit the exact
+    /// snapshot that produced those URLs, so the next scan diffs against
+    /// what was imported. Files that arrived mid-import are NOT in that
+    /// snapshot, so a re-scan afterward still surfaces them as new.
+    /// Runs only from the person's explicit press; the iPod is never written.
     public func importWatchFolderInbox() async {
         guard !watchInboxURLs.isEmpty else { return }
+        guard !isImportingWatchInbox else { return }
         guard !isSyncing, !isSyncStarting else {
             watchFolderStatus = "Wait for the current sync to finish."
             return
         }
+        isImportingWatchInbox = true
+        defer { isImportingWatchInbox = false }
+
+        // Capture BOTH the URLs and the exact snapshot that produced them
+        // BEFORE the first await. Committing monitor.latestSnapshot here
+        // would be a race: a scan that landed mid-import could have added
+        // files to that snapshot that were never staged.
         let urls = watchInboxURLs
+        let snapshot = watchInboxSnapshot
+
         let staged = await addFiles(urls: urls, kind: .music)
         guard staged > 0 else {
             watchFolderStatus = "None of the \(urls.count) track"
@@ -186,15 +212,52 @@ extension CompanionStore {
                 + " could be staged; the inbox was kept."
             return
         }
-        if let monitor = watchFolderMonitor, let snapshot = monitor.latestSnapshot {
+        if let monitor = watchFolderMonitor, let snapshot {
             try? await Task.detached(priority: .utility) {
                 try monitor.commitSnapshot(snapshot)
             }.value
         }
         watchInboxURLs = []
+        watchInboxSnapshot = nil
         watchFolderStatus = "Imported \(staged) of \(urls.count) track"
             + (urls.count == 1 ? "" : "s")
             + " into the library. Sync to the iPod when you are ready."
+
+        // Re-scan so anything that arrived mid-import is surfaced now,
+        // rather than sitting invisible until the next manual scan.
+        await scanWatchFolderNow()
+    }
+
+    /// Prune staged tracks whose Mac source file no longer exists on disk.
+    /// Offered from the Watch Folder panel when a scan reports removed
+    /// files, so the library does not keep pointing at dead paths.
+    /// Returns the number of staged tracks removed.
+    @discardableResult
+    public func removeMissingFromLibrary() -> Int {
+        guard !isSyncing, !isSyncStarting else {
+            watchFolderStatus = "Wait for the current sync to finish."
+            return 0
+        }
+        var removed = 0
+        for hash in stagedOrder {
+            guard let record = stagedRecords[hash] else { continue }
+            if !FileManager.default.fileExists(atPath: record.sourceURL.path) {
+                stagedRecords.removeValue(forKey: hash)
+                removed += 1
+            }
+        }
+        if removed > 0 {
+            stagedOrder.removeAll { stagedRecords[$0] == nil }
+            if let selected = selectedTrackID,
+               !stagedRecords.keys.contains(where: { $0.hex == selected }) {
+                selectedTrackID = nil
+            }
+            watchRemovedPaths = []
+            recomputePlan()
+            watchFolderStatus = "Removed \(removed) missing track"
+                + (removed == 1 ? "" : "s") + " from the library."
+        }
+        return removed
     }
 
     /// Start the automatic watcher when the configuration opts in and the
@@ -222,10 +285,7 @@ extension CompanionStore {
 
     /// One debounced automatic-watch result, applied on the main actor.
     private func handleWatchFolderChange(_ diff: WatchFolderScanDiff) {
-        watchInboxURLs = (diff.added + diff.modified)
-            .sorted { $0.path < $1.path }
-        watchFolderStatus = "\(watchInboxURLs.count) new or changed track"
-            + (watchInboxURLs.count == 1 ? "" : "s") + " found."
+        applyWatchDiff(diff)
     }
 
     /// Stop the automatic watcher, if one is running. Safe to call when
@@ -296,6 +356,11 @@ extension CompanionStore {
     /// mid-flight); progress arrives through `batchAnalysisProgress`. Profiles
     /// the batch produces are kept in the local `.dna` cache so the rest of
     /// the app — Find Similar, the waveform progress bar — sees them too.
+    ///
+    /// The hashing phase (building the work list) runs under
+    /// `isPreparingBatchSonicDNA` with a live Cancel, so the person gets
+    /// immediate feedback and an immediate way out even before the analyzer
+    /// starts.
     public func startBatchSonicDNA(budget: BatchAnalysisBudget) async {
         guard !batchRunInFlight else {
             batchAnalysisStatus = "A batch analysis is already running."
@@ -305,7 +370,24 @@ extension CompanionStore {
         defer { batchRunInFlight = false }
         batchAnalysisBudget = budget
 
-        let items = await batchItems()
+        // Hashing phase: set the flag synchronously before the first await
+        // so the UI shows "Hashing library files…" and a live Cancel
+        // immediately, not only once the analyzer starts.
+        isPreparingBatchSonicDNA = true
+        batchAnalysisStatus = "Hashing library files…"
+        let preparingTask = Task { @MainActor in
+            await batchItems()
+        }
+        batchPreparingTask = preparingTask
+        let items = await preparingTask.value
+        batchPreparingTask = nil
+        isPreparingBatchSonicDNA = false
+
+        if preparingTask.isCancelled {
+            batchAnalysisStatus = "Batch cancelled during hashing."
+            return
+        }
+
         guard !items.isEmpty else {
             batchAnalysisStatus = "No readable audio files in the library to analyze."
             return
@@ -335,6 +417,9 @@ extension CompanionStore {
                 cacheLocalSonicDNA(profile)
             }
         }
+        // Bump the generation so open Discover views refresh with the new
+        // profiles immediately.
+        sonicDNAGeneration &+= 1
         let progress = await analyzer.snapshot()
         batchAnalysisProgress = progress
         batchAnalysisStatus = progress.isCancelled
@@ -358,6 +443,15 @@ extension CompanionStore {
     }
 
     public func cancelBatchSonicDNA() async {
+        // Cancel during the hashing phase: cancel the preparing task and
+        // update the UI immediately — the person pressed Cancel and expects
+        // an immediate response, not one that waits for hashing to finish.
+        if isPreparingBatchSonicDNA {
+            batchPreparingTask?.cancel()
+            isPreparingBatchSonicDNA = false
+            batchAnalysisStatus = "Batch cancelled during hashing."
+            return
+        }
         guard let analyzer = batchAnalyzer else { return }
         await analyzer.cancel()
         batchAnalysisProgress = await analyzer.snapshot()

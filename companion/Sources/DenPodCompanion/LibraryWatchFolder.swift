@@ -255,14 +255,21 @@ public struct WatchFolderScanDiff: Equatable, Sendable {
     public let ignoredCount: Int
     /// Supported audio files found during this scan.
     public let scannedCount: Int
+    /// The exact snapshot this diff was computed from. Committing this
+    /// snapshot after importing `added + modified` marks exactly those files
+    /// as seen — files that arrive mid-import are NOT in this snapshot, so
+    /// the next scan still reports them as new.
+    public let snapshot: WatchFolderSnapshot
 
     public init(added: [URL], modified: [URL], removedRelativePaths: [String],
-                ignoredCount: Int, scannedCount: Int) {
+                ignoredCount: Int, scannedCount: Int,
+                snapshot: WatchFolderSnapshot) {
         self.added = added
         self.modified = modified
         self.removedRelativePaths = removedRelativePaths
         self.ignoredCount = ignoredCount
         self.scannedCount = scannedCount
+        self.snapshot = snapshot
     }
 
     /// Whether anything changed since the previous snapshot.
@@ -285,8 +292,12 @@ public enum WatchFolderScannerError: Error, Equatable {
 /// check), and filters to the supported DenPod audio extensions.
 public struct WatchFolderScanner: Sendable {
     /// Supported DenPod audio extensions for the watch folder inbox.
+    /// Matches `CompanionStore.audioFileExtensions` exactly so the watch
+    /// folder and the importer agree on what counts as audio.
     public static let supportedAudioExtensions: Set<String> = [
-        "flac", "m4a", "mp3", "wav", "aif", "aiff", "aac", "alac", "caf",
+        "flac", "alac", "m4a", "m4b", "mp4", "aac", "wav", "wave",
+        "aif", "aiff", "aifc", "mp3", "ogg", "oga", "opus", "wma",
+        "ape", "dsf", "dff",
     ]
 
     /// The folder to scan, as given by the caller.
@@ -431,7 +442,8 @@ public struct WatchFolderScanner: Sendable {
                 modified: [],
                 removedRelativePaths: [],
                 ignoredCount: ignoredCount,
-                scannedCount: current.fingerprints.count
+                scannedCount: current.fingerprints.count,
+                snapshot: current
             )
         }
 
@@ -470,7 +482,8 @@ public struct WatchFolderScanner: Sendable {
             modified: modified,
             removedRelativePaths: removed,
             ignoredCount: ignoredCount,
-            scannedCount: current.fingerprints.count
+            scannedCount: current.fingerprints.count,
+            snapshot: current
         )
     }
 }

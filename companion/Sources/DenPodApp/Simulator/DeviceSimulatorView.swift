@@ -97,6 +97,7 @@ public struct DeviceSimulatorView: View {
     @State private var toastMessage: String?
     @State private var toastTask: Task<Void, Never>?
     @State private var didAutoLoadStagedLibrary = false
+    @State private var isAutoLoadingStagedLibrary = false
     @FocusState private var keyboardFocused: Bool
 
     private static let bodyWidth: CGFloat = 388
@@ -309,18 +310,27 @@ public struct DeviceSimulatorView: View {
 
     /// Load the window's staged library once per appearance, so opening the
     /// simulator from the main window shows the person's own tracks without
-    /// another click. When nothing is staged the controller keeps the demo
-    /// library and says so in its note; the toast only appears when the
-    /// staged library actually replaced it.
+    /// another click. The once-per-appearance latch is set only inside the
+    /// task, and only when the staged library actually mounted: a failed load
+    /// (a missing file, a refused volume) leaves it clear, so closing and
+    /// reopening the window — or fixing the file — retries cleanly instead of
+    /// latching a failure. The separate in-flight guard keeps a slow load from
+    /// starting twice; the task clears it when it finishes, whenever that is.
+    /// When nothing is staged the controller keeps the demo library and says
+    /// so in its note; the toast only appears when the staged library actually
+    /// replaced it.
     private func autoLoadStagedLibraryIfNeeded() {
         guard !didAutoLoadStagedLibrary,
+              !isAutoLoadingStagedLibrary,
               controller.isRunning,
               let action = onLoadStagedLibrary
         else { return }
-        didAutoLoadStagedLibrary = true
+        isAutoLoadingStagedLibrary = true
         Task { @MainActor in
+            defer { isAutoLoadingStagedLibrary = false }
             _ = await action()
             if controller.mountedVolumeLabel == "Staged Library" {
+                didAutoLoadStagedLibrary = true
                 showToast(controller.lastActionNote ?? "Staged library loaded.")
             }
         }

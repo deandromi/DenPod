@@ -513,6 +513,71 @@ final class StateLogReaderTests: XCTestCase {
         XCTAssertEqual(fromSlice, fromData)
     }
 
+    // MARK: - the volume-limit setting record (type 1, key 5)
+
+    private let settingType: UInt16 = 1
+    private let volumeLimitKey: UInt32 = 5
+
+    private func volumeLimitPayload(_ level: UInt8) -> Data {
+        Data([level])
+    }
+
+    func testVolumeLimitRecordConstantsMatchThePrefsHeader() {
+        // DEN_PREFS_TYPE_SETTING / DEN_PREFS_KEY_VOLUME_LIMIT in
+        // firmware/den_prefs.h.
+        XCTAssertEqual(StateLogReader.volumeLimitRecordType, 1)
+        XCTAssertEqual(StateLogReader.volumeLimitRecordKey, 5)
+        XCTAssertEqual(settingType, StateLogReader.volumeLimitRecordType)
+        XCTAssertEqual(volumeLimitKey, StateLogReader.volumeLimitRecordKey)
+    }
+
+    func testVolumeLimitRecordDecodesEveryLevel() throws {
+        for level in DeviceSettings.VolumeLimitLevel.allCases {
+            let snapshot = try readPartition(frames: [
+                frame(settingType, key: volumeLimitKey,
+                      payload: volumeLimitPayload(level.rawValue))
+            ])
+            XCTAssertEqual(snapshot.volumeLimitLevel, level)
+        }
+    }
+
+    func testVolumeLimitAbsentOrOutOfRangeDecodesAsNil() throws {
+        XCTAssertNil(try readPartition(frames: []).volumeLimitLevel)
+
+        for invalid: UInt8 in [6, 7, 255] {
+            let snapshot = try readPartition(frames: [
+                frame(settingType, key: volumeLimitKey,
+                      payload: volumeLimitPayload(invalid))
+            ])
+            XCTAssertNil(snapshot.volumeLimitLevel)
+        }
+    }
+
+    func testVolumeLimitLastOneByteRecordWinsAndOtherShapesAreIgnored() throws {
+        // The last one-byte record wins, exactly as the live-set rule behind
+        // den_prefs_load_byte chooses it.
+        let both = try readPartition(frames: [
+            frame(settingType, key: volumeLimitKey, payload: volumeLimitPayload(2)),
+            frame(settingType, key: volumeLimitKey, payload: volumeLimitPayload(5)),
+        ])
+        XCTAssertEqual(both.volumeLimitLevel, .percent90)
+
+        // A different payload length is not a byte setting: prefs_visit_byte
+        // requires length == 1, so the record never touches the level.
+        let wrongLength = try readPartition(frames: [
+            frame(settingType, key: volumeLimitKey, payload: volumeLimitPayload(3)),
+            frame(settingType, key: volumeLimitKey, payload: Data([3, 0])),
+        ])
+        XCTAssertEqual(wrongLength.volumeLimitLevel, .percent70)
+
+        // Another key or another type is not the volume limit.
+        let foreign = try readPartition(frames: [
+            frame(settingType, key: 7, payload: volumeLimitPayload(4)),
+            frame(9, key: volumeLimitKey, payload: volumeLimitPayload(4)),
+        ])
+        XCTAssertNil(foreign.volumeLimitLevel)
+    }
+
     // MARK: - the On-the-Go record (type 10, key 1)
 
     private let otgType: UInt16 = 10

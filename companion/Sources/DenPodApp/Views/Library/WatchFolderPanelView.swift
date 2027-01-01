@@ -26,6 +26,9 @@ public struct WatchFolderPanelView: View {
                 modeRow
                 scanRow
                 inboxRow
+                if !store.watchRemovedPaths.isEmpty {
+                    removedFilesRow
+                }
             }
             .padding(.vertical, 20)
             .denPodBlockHairline()
@@ -146,13 +149,23 @@ public struct WatchFolderPanelView: View {
             }
             .buttonStyle(.glassProminent)
             .tint(store.accent.color)
-            .disabled(store.watchFolderConfig == nil || store.isScanningWatchFolder)
+            .disabled(store.watchFolderConfig == nil
+                      || store.isScanningWatchFolder
+                      || store.isImportingWatchInbox)
         }
     }
 
     private var scanDetail: String {
+        if store.isImportingWatchInbox {
+            return "Importing tracks into the library…"
+        }
         if let status = store.watchFolderStatus, !status.isEmpty {
-            return status
+            var detail = status
+            if store.watchIgnoredCount > 0 {
+                detail += " \(store.watchIgnoredCount) non-audio file"
+                    + (store.watchIgnoredCount == 1 ? " was" : "s were") + " skipped."
+            }
+            return detail
         }
         if let lastScan = store.watchFolderConfig?.lastScanDate {
             return "Last scanned \(lastScan.formatted(date: .abbreviated, time: .shortened))."
@@ -172,21 +185,51 @@ public struct WatchFolderPanelView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 24)
-            Button("Import New Tracks") {
+            Button(store.isImportingWatchInbox ? "Importing…" : "Import New Tracks") {
                 Task { @MainActor in await store.importWatchFolderInbox() }
             }
             .buttonStyle(.glassProminent)
             .tint(store.accent.color)
-            .disabled(store.watchInboxURLs.isEmpty)
+            .disabled(store.watchInboxURLs.isEmpty || store.isImportingWatchInbox)
         }
     }
 
     private var inboxDetail: String {
+        if store.isImportingWatchInbox {
+            return "Staging tracks in the Mac library…"
+        }
         let count = store.watchInboxURLs.count
         guard count > 0 else {
             return "No new tracks waiting."
         }
         return "\(count) new or changed track\(count == 1 ? "" : "s") waiting to be staged in the Mac library."
+    }
+
+    /// Shown when a scan found files that were previously imported but have
+    /// since been removed from the watched folder. Offers a one-click prune
+    /// of staged tracks whose source files no longer exist.
+    private var removedFilesRow: some View {
+        HStack(alignment: .center, spacing: 24) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Removed Files")
+                    .font(DenPodTheme.infoFont)
+                    .foregroundStyle(DenPodTheme.ink)
+                Text(removedFilesDetail)
+                    .font(DenPodTheme.metaFont)
+                    .foregroundStyle(DenPodTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 24)
+            Button("Remove Missing from Library") {
+                store.removeMissingFromLibrary()
+            }
+            .buttonStyle(.glass)
+        }
+    }
+
+    private var removedFilesDetail: String {
+        let count = store.watchRemovedPaths.count
+        return "\(count) previously imported file\(count == 1 ? " was" : "s were") removed from this folder."
     }
 
     // MARK: - the §7.4 note

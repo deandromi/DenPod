@@ -85,6 +85,45 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         }
     }
 
+    /// The six volume-limit levels `settings.bin` byte 12 carries
+    /// (`volumeLimitByteOffset`) and the device's state log stores under
+    /// `DEN_PREFS_KEY_VOLUME_LIMIT`.
+    ///
+    /// The raw value is the firmware's own level index, bounded by
+    /// `DEN_PREFS_VOLUME_LIMIT_LEVELS` (6) in `firmware/den_prefs.h`. Raw 1 is
+    /// the legacy Off/On flag's "on": the wire used to carry only 0 or 1, and
+    /// "on" has always meant the 80% cap — the firmware's own settings row
+    /// still labels that index "On" (`den_ui_settings_volume_limits` in
+    /// `shared/ui/den_ui_router_settings.c`), while 2...5 are the finer 60%,
+    /// 70%, 85% and 90% caps. `decodeBinary` refuses a byte outside these six
+    /// cases rather than clamping it, exactly as it refuses an unknown
+    /// playback-speed byte.
+    public enum VolumeLimitLevel: UInt8, CaseIterable, Codable, Equatable, Sendable {
+        case off = 0
+        case percent80 = 1
+        case percent60 = 2
+        case percent70 = 3
+        case percent85 = 4
+        case percent90 = 5
+
+        /// The picker's order: Off, then the caps ascending by percentage.
+        /// (`allCases` is declaration order, which follows the wire index.)
+        public static var orderedCases: [VolumeLimitLevel] {
+            [.off, .percent60, .percent70, .percent80, .percent85, .percent90]
+        }
+
+        public var displayName: String {
+            switch self {
+            case .off: return "Off"
+            case .percent80: return "80%"
+            case .percent60: return "60%"
+            case .percent70: return "70%"
+            case .percent85: return "85%"
+            case .percent90: return "90%"
+            }
+        }
+    }
+
     public enum BacklightTimeout: UInt8, Codable, CaseIterable, Identifiable, Sendable {
         case seconds5 = 0
         case seconds15 = 1
@@ -253,11 +292,11 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
     public static let eqBandCount = 5
     public static let eqMinDB: Int8 = -12
     public static let eqMaxDB: Int8 = 12
-    /// `settings.bin` byte 12, the volume limit. The firmware's decoder
-    /// (`den_prefs_decode_settings_bin` in `firmware/den_prefs_import.c`)
-    /// accepts only 0 or 1 here — the legacy Off/On flag — even though the
-    /// device's own settings row offers six levels from its state log, so
-    /// this offset's domain is exactly `0...1` on the wire.
+    /// `settings.bin` byte 12, the volume limit. The domain is the six
+    /// `VolumeLimitLevel` cases (`0...5`, bounded by
+    /// `DEN_PREFS_VOLUME_LIMIT_LEVELS` in `firmware/den_prefs.h`): byte 1 is
+    /// the legacy Off/On flag's "on" and means the 80% cap, so a binary written
+    /// by an older companion still decodes to the same level here.
     public static let volumeLimitByteOffset = 12
     /// `settings.bin` byte 36, the playback speed level
     /// (`DEN_PREFS_SETTINGS_BIN_SPEED_OFFSET`). Domain `0...4`.
@@ -268,7 +307,15 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
     public var brightness: BacklightBrightness
     public var shuffle: Bool
     public var repeatMode: RepeatMode
-    public var volumeLimit: Bool
+    /// The volume limit as one of the firmware's six levels (byte 12).
+    public var volumeLimitLevel: VolumeLimitLevel
+    /// Backwards-compatible Off/On view of `volumeLimitLevel`: the legacy
+    /// wire flag's "on" always meant the 80% cap, so `true` maps to
+    /// `.percent80` and any level above Off reads back as `true`.
+    public var volumeLimit: Bool {
+        get { volumeLimitLevel != .off }
+        set { volumeLimitLevel = newValue ? .percent80 : .off }
+    }
     public var eqPreset: EQPreset
     public var volume255: UInt8
     public var albumViewList: Bool
@@ -311,6 +358,7 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         shuffle: Bool = false,
         repeatMode: RepeatMode = .off,
         volumeLimit: Bool = false,
+        volumeLimitLevel: VolumeLimitLevel? = nil,
         eqPreset: EQPreset = .off,
         volume255: UInt8 = 200,
         albumViewList: Bool = false,
@@ -330,7 +378,9 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         self.brightness = brightness
         self.shuffle = shuffle
         self.repeatMode = repeatMode
-        self.volumeLimit = volumeLimit
+        // An explicit level wins over the legacy Bool; the Bool's "on" has
+        // always meant the 80% cap, so old callers keep their exact wire byte.
+        self.volumeLimitLevel = volumeLimitLevel ?? (volumeLimit ? .percent80 : .off)
         self.eqPreset = eqPreset
         self.volume255 = volume255
         self.albumViewList = albumViewList
@@ -353,6 +403,7 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         case shuffle
         case repeatMode
         case volumeLimit
+        case volumeLimitLevel
         case eqPreset
         case volume255
         case albumViewList
@@ -368,12 +419,26 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
 
     /// `settings.json` is read from volumes written by older companions, so a
     /// missing `brightness` key keeps the firmware's middle step instead of
-    /// failing the whole decode, and a missing `sleepTimerMinutes` key keeps
-    /// the timer off. `encode(to:)` stays synthesised and always writes both
-    /// keys. Decoding goes through the memberwise init, so clamping and
-    /// snapping apply on this path too.
+    /// failing the whole decode, a missing `sleepTimerMinutes` key keeps the
+    /// timer off, and a missing `volumeLimitLevel` key falls back to the
+    /// legacy `volumeLimit` Off/On Bool (whose "on" meant the 80% cap) before
+    /// defaulting to Off. `encode(to:)` writes every key, including both
+    /// `volumeLimitLevel` and the legacy `volumeLimit` Bool, so a settings
+    /// file this companion writes still decodes in an older one. Decoding goes
+    /// through the memberwise init, so clamping and snapping apply on this
+    /// path too.
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        let volumeLimitLevel: VolumeLimitLevel
+        if let level = try container.decodeIfPresent(VolumeLimitLevel.self,
+                                                     forKey: .volumeLimitLevel) {
+            volumeLimitLevel = level
+        } else if let legacy = try container.decodeIfPresent(Bool.self,
+                                                             forKey: .volumeLimit) {
+            volumeLimitLevel = legacy ? .percent80 : .off
+        } else {
+            volumeLimitLevel = .off
+        }
         self.init(
             accentIndex: try container.decode(UInt8.self, forKey: .accentIndex),
             backlight: try container.decode(BacklightTimeout.self, forKey: .backlight),
@@ -381,7 +446,7 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
                                                       forKey: .brightness) ?? .medium,
             shuffle: try container.decode(Bool.self, forKey: .shuffle),
             repeatMode: try container.decode(RepeatMode.self, forKey: .repeatMode),
-            volumeLimit: try container.decode(Bool.self, forKey: .volumeLimit),
+            volumeLimitLevel: volumeLimitLevel,
             eqPreset: try container.decode(EQPreset.self, forKey: .eqPreset),
             volume255: try container.decode(UInt8.self, forKey: .volume255),
             albumViewList: try container.decode(Bool.self, forKey: .albumViewList),
@@ -399,6 +464,34 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
             progressStyle: try container.decodeIfPresent(ProgressStyle.self, forKey: .progressStyle) ?? .studio,
             playbackSpeed: try container.decodeIfPresent(DevicePlaybackSpeed.self, forKey: .playbackSpeed) ?? .normal
         )
+    }
+
+    /// Writes every key, including the legacy `volumeLimit` Off/On Bool next
+    /// to `volumeLimitLevel`: an older companion reads only the Bool, and its
+    /// "on" is exactly the 80% cap this level carries, so the file stays
+    /// readable in both directions.
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(accentIndex, forKey: .accentIndex)
+        try container.encode(backlight, forKey: .backlight)
+        try container.encode(brightness, forKey: .brightness)
+        try container.encode(shuffle, forKey: .shuffle)
+        try container.encode(repeatMode, forKey: .repeatMode)
+        try container.encode(volumeLimitLevel, forKey: .volumeLimitLevel)
+        try container.encode(volumeLimit, forKey: .volumeLimit)
+        try container.encode(eqPreset, forKey: .eqPreset)
+        try container.encode(volume255, forKey: .volume255)
+        try container.encode(albumViewList, forKey: .albumViewList)
+        try container.encode(showFormat, forKey: .showFormat)
+        try container.encode(replayGain, forKey: .replayGain)
+        try container.encode(eqCustomActive, forKey: .eqCustomActive)
+        try container.encode(eqCustomDB, forKey: .eqCustomDB)
+        try container.encode(updatedUnixSeconds, forKey: .updatedUnixSeconds)
+        try container.encode(sleepTimerMinutes, forKey: .sleepTimerMinutes)
+        try container.encode(batteryIconVisibility, forKey: .batteryIconVisibility)
+        try container.encode(playerLayout, forKey: .playerLayout)
+        try container.encode(progressStyle, forKey: .progressStyle)
+        try container.encode(playbackSpeed, forKey: .playbackSpeed)
     }
 
     /// The sleep-timer values the picker offers, in minutes: 0 is off.
@@ -442,7 +535,7 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         block[9] = backlight.rawValue
         block[10] = shuffle ? 1 : 0
         block[11] = repeatMode.rawValue
-        block[12] = volumeLimit ? 1 : 0
+        block[Self.volumeLimitByteOffset] = volumeLimitLevel.rawValue
         block[13] = eqPreset.rawValue
         block[14] = volume255
         block[15] = albumViewList ? 1 : 0
@@ -499,13 +592,12 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
         guard let repeatMode = RepeatMode(rawValue: block[11]) else {
             throw CodecError.invalidField("repeatMode")
         }
-        // Byte 12 is the volume limit. The firmware's settings.bin decoder
-        // refuses a byte above 1 (`bytes[12] > 1u` in den_prefs_import.c) —
-        // the wire format carries the legacy Off/On flag even though the
-        // device's own settings row cycles six levels from its state log —
-        // so this decoder refuses the same bytes rather than guessing a
-        // level the firmware would reject whole-blob anyway.
-        guard block[Self.volumeLimitByteOffset] <= 1 else {
+        // Byte 12 is the volume limit: one of the six VolumeLimitLevel cases
+        // (0...5, bounded by DEN_PREFS_VOLUME_LIMIT_LEVELS). A byte outside
+        // the six levels is refused rather than clamped to a guessed level,
+        // exactly as an unknown playback-speed byte is; byte 1 remains the
+        // legacy Off/On flag's "on" and decodes to the 80% cap.
+        guard let volumeLimitLevel = VolumeLimitLevel(rawValue: block[Self.volumeLimitByteOffset]) else {
             throw CodecError.invalidField("volumeLimit")
         }
         guard let eqPreset = EQPreset(rawValue: block[13]) else {
@@ -562,7 +654,7 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
             brightness: brightness,
             shuffle: block[10] != 0,
             repeatMode: repeatMode,
-            volumeLimit: block[12] != 0,
+            volumeLimitLevel: volumeLimitLevel,
             eqPreset: eqPreset,
             volume255: block[14],
             albumViewList: block[15] != 0,

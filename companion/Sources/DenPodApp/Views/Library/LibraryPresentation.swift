@@ -45,9 +45,9 @@ enum DenPodLibraryPresentation {
 
     static func supportsSearch(for section: SidebarSection) -> Bool {
         switch section {
-        case .albums, .artists, .tracks, .podcasts, .audiobooks, .games:
+        case .albums, .artists, .tracks, .podcasts, .audiobooks, .games, .history:
             return true
-        case .playlists, .history, .discover, .settings, .updatesAndRepair:
+        case .playlists, .discover, .settings, .updatesAndRepair:
             return false
         }
     }
@@ -62,8 +62,11 @@ enum DenPodLibraryPresentation {
     }
 
     static func searchPlaceholder(for section: SidebarSection) -> String {
-        section == .tracks ? "Search tracks or lyrics"
-            : "Search \(section.title.lowercased())"
+        switch section {
+        case .tracks: return "Search tracks or lyrics"
+        case .history: return "Search history"
+        default: return "Search \(section.title.lowercased())"
+        }
     }
 
     static func sectionTracks(from libraryTracks: [Track],

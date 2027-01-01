@@ -73,12 +73,43 @@ final class SimulatorBridgeTests: XCTestCase {
     }
 
     func testScreenValuesMatchTheRouterHeader() {
-        XCTAssertEqual(SimScreen.allCases.map(\.rawValue), Array(0...10) + Array(12...17))
+        // den_ui_router.h's den_ui_screen, in the header's order: every value
+        // in 0...30 except the retired simulator ID 11, which stays unused.
+        XCTAssertEqual(SimScreen.allCases.map(\.rawValue),
+                       Array(0...10) + Array(12...30))
+        XCTAssertEqual(SimScreen.allCases.count, 30)
+        XCTAssertNil(SimScreen(rawValue: 11), "retired ID 11 must stay unused")
         XCTAssertEqual(SimScreen.nowPlaying.rawValue, 14)
         XCTAssertEqual(SimScreen.charging.rawValue, 15)
         XCTAssertEqual(SimScreen.sync.rawValue, 16)
         XCTAssertEqual(SimScreen.error.rawValue, 17)
+        XCTAssertEqual(SimScreen.games.rawValue, 18)
+        XCTAssertEqual(SimScreen.game2048.rawValue, 19)
+        XCTAssertEqual(SimScreen.sudoku.rawValue, 20)
+        XCTAssertEqual(SimScreen.needle.rawValue, 21)
+        XCTAssertEqual(SimScreen.chess.rawValue, 22)
+        XCTAssertEqual(SimScreen.timeline.rawValue, 23)
+        XCTAssertEqual(SimScreen.solitaire.rawValue, 24)
+        XCTAssertEqual(SimScreen.minesweeper.rawValue, 25)
+        XCTAssertEqual(SimScreen.othello.rawValue, 26)
+        XCTAssertEqual(SimScreen.snake.rawValue, 27)
+        XCTAssertEqual(SimScreen.connect4.rawValue, 28)
+        XCTAssertEqual(SimScreen.tetris.rawValue, 29)
+        XCTAssertEqual(SimScreen.memory.rawValue, 30)
         XCTAssertEqual(SimScreen.nowPlaying.displayName, "Now Playing")
+        XCTAssertEqual(SimScreen.games.displayName, "Games")
+        XCTAssertEqual(SimScreen.game2048.displayName, "2048")
+        XCTAssertEqual(SimScreen.sudoku.displayName, "Sudoku")
+        XCTAssertEqual(SimScreen.needle.displayName, "Needle Drop")
+        XCTAssertEqual(SimScreen.chess.displayName, "Chess")
+        XCTAssertEqual(SimScreen.timeline.displayName, "Music Timeline")
+        XCTAssertEqual(SimScreen.solitaire.displayName, "Solitaire")
+        XCTAssertEqual(SimScreen.minesweeper.displayName, "Minesweeper")
+        XCTAssertEqual(SimScreen.othello.displayName, "Othello")
+        XCTAssertEqual(SimScreen.snake.displayName, "Snake")
+        XCTAssertEqual(SimScreen.connect4.displayName, "Connect Four")
+        XCTAssertEqual(SimScreen.tetris.displayName, "Tetris")
+        XCTAssertEqual(SimScreen.memory.displayName, "Cover Memory")
     }
 
     // MARK: - boot

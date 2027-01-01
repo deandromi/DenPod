@@ -165,7 +165,7 @@ public struct MoodCompassView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(DenPodTheme.canvas)
-        .task(id: store.libraryTracks) {
+        .task(id: "\(store.libraryTracks.count)-\(store.sonicDNAGeneration)") {
             await loadLibrary()
         }
         .onDisappear { analysisTask?.cancel() }

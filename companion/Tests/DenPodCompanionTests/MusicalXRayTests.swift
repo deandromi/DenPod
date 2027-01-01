@@ -1,6 +1,7 @@
-// DenPod companion tests — Musical X-Ray role parsing, tag parsing and index
-// queries.
+// DenPod companion tests — Musical X-Ray role parsing, tag parsing, index
+// queries and the persistent credit store.
 
+import Foundation
 import XCTest
 @testable import DenPodCompanion
 
@@ -308,5 +309,107 @@ final class MusicalXRayTests: XCTestCase {
         }
         XCTAssertEqual(bob?.recordingCount, 1)
         XCTAssertEqual(bob?.roles, [.guitar, .bass])
+    }
+
+    // MARK: - MusicalXRayStore persistence (H9)
+
+    private func makeStoreDirectory(_ label: String) throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MusicalXRayTests-\(label)-\(UUID().uuidString)",
+                                    isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    private func sampleRecord(_ hash: String = "h1") -> TrackCreditsRecord {
+        TrackCreditsRecord(
+            contentHashHex: hash,
+            title: "Red", artist: "King Crimson", album: "Red",
+            credits: [
+                TrackCredit(person: "Robert Fripp", role: .guitar,
+                            detail: "lead guitar"),
+                TrackCredit(person: "Bill Bruford", role: .drums)
+            ])
+    }
+
+    func testStoreRoundTripPersistsRecords() throws {
+        let dir = try makeStoreDirectory("roundtrip")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = MusicalXRayStore(baseURL: dir)
+
+        // Missing file loads as empty.
+        XCTAssertTrue(store.loadAll().isEmpty)
+        XCTAssertTrue(try store.loadAllStrict().isEmpty)
+
+        // Save and reload.
+        let records = [sampleRecord("h1"), sampleRecord("h2")]
+        try store.save(records)
+        XCTAssertEqual(store.loadAll(), records)
+        XCTAssertEqual(try store.loadAllStrict(), records)
+
+        // Overwrite with a subset.
+        try store.save([sampleRecord("h1")])
+        XCTAssertEqual(store.loadAll(), [sampleRecord("h1")])
+
+        // Save an empty list.
+        try store.save([])
+        XCTAssertTrue(store.loadAll().isEmpty)
+    }
+
+    func testStoreFailsClosedOnCorruptFile() throws {
+        let dir = try makeStoreDirectory("corrupt")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = MusicalXRayStore(baseURL: dir)
+
+        // Write garbage bytes directly to the store file.
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let fileURL = dir.appendingPathComponent(MusicalXRayStore.fileName)
+        try Data("not valid json {{{".utf8).write(to: fileURL)
+
+        // loadAll() is safe and returns empty.
+        XCTAssertTrue(store.loadAll().isEmpty)
+
+        // loadAllStrict() throws corruptFile.
+        XCTAssertThrowsError(try store.loadAllStrict()) { error in
+            guard case MusicalXRayStoreError.corruptFile = error else {
+                return XCTFail("expected corruptFile, got \(error)")
+            }
+        }
+
+        // save() refuses to overwrite the corrupt file.
+        XCTAssertThrowsError(try store.save([sampleRecord()])) { error in
+            guard case MusicalXRayStoreError.corruptFile = error else {
+                return XCTFail("expected corruptFile, got \(error)")
+            }
+        }
+
+        // The corrupt bytes are still there — nothing was overwritten.
+        let data = try Data(contentsOf: fileURL)
+        XCTAssertEqual(data, Data("not valid json {{{".utf8))
+    }
+
+    func testStoreFailsClosedOnZeroByteFile() throws {
+        let dir = try makeStoreDirectory("zerobyte")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = MusicalXRayStore(baseURL: dir)
+
+        let fileURL = dir.appendingPathComponent(MusicalXRayStore.fileName)
+        try Data().write(to: fileURL)
+
+        XCTAssertTrue(store.loadAll().isEmpty)
+        XCTAssertThrowsError(try store.loadAllStrict()) { error in
+            guard case MusicalXRayStoreError.corruptFile = error else {
+                return XCTFail("expected corruptFile, got \(error)")
+            }
+        }
+        XCTAssertThrowsError(try store.save([sampleRecord()]))
+    }
+
+    func testStoreDefaultBaseURLIsUnderApplicationSupport() {
+        let url = MusicalXRayStore.defaultBaseURL()
+        XCTAssertTrue(url.path.contains("Application Support"))
+        XCTAssertTrue(url.path.contains("DenPod"))
+        XCTAssertTrue(url.path.contains("MusicalXRay"))
+        XCTAssertEqual(MusicalXRayStore.fileName, "credits.json")
     }
 }

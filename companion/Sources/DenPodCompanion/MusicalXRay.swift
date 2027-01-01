@@ -9,6 +9,114 @@
 
 import Foundation
 
+// MARK: - persistent store
+
+/// Why a Musical X-Ray store operation refused to touch the file on disk.
+public enum MusicalXRayStoreError: Error, Equatable, LocalizedError {
+    /// The store file exists but could not be read at all.
+    case unreadableFile(URL)
+    /// The store file exists but is not valid credit-record JSON — including
+    /// a zero-byte file. Writes are refused so recoverable bytes are never
+    /// silently replaced by a list that reads as empty.
+    case corruptFile(URL)
+
+    public var errorDescription: String? {
+        switch self {
+        case .unreadableFile(let url):
+            return "the Musical X-Ray store at \(url.path) exists but could not be read"
+        case .corruptFile(let url):
+            return "the Musical X-Ray store at \(url.path) is not valid JSON; " +
+                "refusing to overwrite it"
+        }
+    }
+}
+
+/// The companion's permanent JSON store for Musical X-Ray credit records.
+///
+/// The file lives at
+/// `~/Library/Application Support/DenPod/MusicalXRay/credits.json`
+/// unless `baseURL` names another directory (tests always name one). Writes
+/// are atomic and fail closed: a corrupt existing file is never silently
+/// replaced.
+public struct MusicalXRayStore: Sendable {
+    public static let fileName = "credits.json"
+    public static let directoryName = "MusicalXRay"
+
+    public let baseURL: URL
+
+    public var fileURL: URL {
+        baseURL.appendingPathComponent(Self.fileName, isDirectory: false)
+    }
+
+    public init(baseURL: URL = MusicalXRayStore.defaultBaseURL()) {
+        self.baseURL = baseURL
+    }
+
+    public static func defaultBaseURL() -> URL {
+        let manager = FileManager.default
+        let support = manager.urls(for: .applicationSupportDirectory,
+                                   in: .userDomainMask).first
+            ?? manager.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Application Support",
+                                        isDirectory: true)
+        return support
+            .appendingPathComponent("DenPod", isDirectory: true)
+            .appendingPathComponent(directoryName, isDirectory: true)
+    }
+
+    /// Every stored credit record in stored order. A missing, empty or
+    /// unreadable file is an empty list. This safe load never throws; use
+    /// `loadAllStrict()` when the caller must tell "no store yet" apart from
+    /// "the store on disk is corrupt".
+    public func loadAll() -> [TrackCreditsRecord] {
+        guard let data = try? Data(contentsOf: fileURL), !data.isEmpty
+        else { return [] }
+        return (try? JSONDecoder().decode([TrackCreditsRecord].self, from: data))
+            ?? []
+    }
+
+    /// Every stored credit record, or an explicit error when the file on disk
+    /// exists but cannot be read or decoded. A missing file is an empty list;
+    /// an existing file that is unreadable, zero-byte or not valid JSON throws
+    /// `MusicalXRayStoreError` instead of reading as empty, so callers can
+    /// refuse to overwrite recoverable bytes.
+    public func loadAllStrict() throws -> [TrackCreditsRecord] {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            return []
+        }
+        let data: Data
+        do {
+            data = try Data(contentsOf: fileURL)
+        } catch {
+            throw MusicalXRayStoreError.unreadableFile(fileURL)
+        }
+        guard !data.isEmpty else {
+            throw MusicalXRayStoreError.corruptFile(fileURL)
+        }
+        do {
+            return try JSONDecoder().decode([TrackCreditsRecord].self, from: data)
+        } catch {
+            throw MusicalXRayStoreError.corruptFile(fileURL)
+        }
+    }
+
+    /// Replace the entire store with `records`, atomically.
+    ///
+    /// Throws `MusicalXRayStoreError.corruptFile` without writing when the
+    /// existing store file cannot be decoded, so a corrupt `credits.json` is
+    /// never silently replaced by a list holding only the new records.
+    public func save(_ records: [TrackCreditsRecord]) throws {
+        // Fail closed: verify the existing file decodes before overwriting.
+        _ = try loadAllStrict()
+        try FileManager.default.createDirectory(
+            at: baseURL, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(records)
+        try data.write(to: fileURL, options: .atomic)
+    }
+}
+
 /// The roles a credit can carry after normalisation.
 public enum CreditRole: String, CaseIterable, Codable, Hashable, Sendable {
     case vocals

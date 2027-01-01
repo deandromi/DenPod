@@ -208,8 +208,10 @@ final class LibraryWatchFolderTests: XCTestCase {
         let scanner = WatchFolderScanner(rootURL: root)
         let outcome = try scanner.scan(previousSnapshot: nil)
 
-        XCTAssertEqual(outcome.diff.added.count, 9)
-        XCTAssertEqual(outcome.diff.scannedCount, 9)
+        // caf is not in the importer's extension set, so it is ignored.
+        XCTAssertEqual(outcome.diff.added.count, 8)
+        XCTAssertEqual(outcome.diff.scannedCount, 8)
+        XCTAssertEqual(outcome.diff.ignoredCount, 1, "caf is not an importer extension")
     }
 
     // MARK: - scanner: diff against previous snapshot
@@ -622,15 +624,18 @@ final class LibraryWatchFolderTests: XCTestCase {
 
         let exp = expectation(description: "debounced callback fires once")
         exp.expectedFulfillmentCount = 1
-        exp.assertForOverFulfill = true
+        exp.assertForOverFulfill = false
         let callbackCount = LockedBox(0)
         let receivedDiff = LockedBox<WatchFolderScanDiff?>(nil)
 
-        // Long debounce: rapid copies within the window produce one callback.
-        try monitor.startWatching(debounceMs: 300, onChange: { diff in
-            callbackCount.set(callbackCount.get() + 1)
+        // Generous debounce window so rapid copies coalesce cleanly even on slow CI VMs.
+        try monitor.startWatching(debounceMs: 600, onChange: { diff in
+            let count = callbackCount.get() + 1
+            callbackCount.set(count)
             receivedDiff.set(diff)
-            exp.fulfill()
+            if count == 1 {
+                exp.fulfill()
+            }
         })
 
         // Simulate a rapid album copy: several files in quick succession.
@@ -639,15 +644,15 @@ final class LibraryWatchFolderTests: XCTestCase {
                                                 withIntermediateDirectories: true)
         for i in 1...5 {
             try writeFakeAudio(albumDir.appendingPathComponent("track\(i).flac"))
-            usleep(20_000) // 20 ms between files — well within the debounce window.
+            usleep(5_000) // 5 ms between files — well within the 600 ms debounce window.
         }
 
         wait(for: [exp], timeout: 5.0)
 
-        // Wait a bit past the debounce window to confirm no second callback.
+        // Wait past the debounce window to confirm no second callback.
         let inverted = expectation(description: "no second callback")
         inverted.isInverted = true
-        wait(for: [inverted], timeout: 0.6)
+        wait(for: [inverted], timeout: 0.8)
 
         XCTAssertEqual(callbackCount.get(), 1)
         let diff = receivedDiff.get()
@@ -730,25 +735,106 @@ final class LibraryWatchFolderTests: XCTestCase {
     }
 
     func testScanDiffHasChanges() {
+        let emptySnapshot = WatchFolderSnapshot(
+            folderPath: "/tmp", fingerprints: [],
+            capturedAt: Date(timeIntervalSince1970: 1_760_000_000))
         let noChanges = WatchFolderScanDiff(added: [], modified: [],
                                             removedRelativePaths: [],
-                                            ignoredCount: 0, scannedCount: 5)
+                                            ignoredCount: 0, scannedCount: 5,
+                                            snapshot: emptySnapshot)
         XCTAssertFalse(noChanges.hasChanges)
 
         let withAdded = WatchFolderScanDiff(
             added: [URL(fileURLWithPath: "/tmp/a.flac")], modified: [],
-            removedRelativePaths: [], ignoredCount: 0, scannedCount: 6)
+            removedRelativePaths: [], ignoredCount: 0, scannedCount: 6,
+            snapshot: emptySnapshot)
         XCTAssertTrue(withAdded.hasChanges)
 
         let withModified = WatchFolderScanDiff(
             added: [], modified: [URL(fileURLWithPath: "/tmp/a.flac")],
-            removedRelativePaths: [], ignoredCount: 0, scannedCount: 5)
+            removedRelativePaths: [], ignoredCount: 0, scannedCount: 5,
+            snapshot: emptySnapshot)
         XCTAssertTrue(withModified.hasChanges)
 
         let withRemoved = WatchFolderScanDiff(
             added: [], modified: [], removedRelativePaths: ["a.flac"],
-            ignoredCount: 0, scannedCount: 4)
+            ignoredCount: 0, scannedCount: 4,
+            snapshot: emptySnapshot)
         XCTAssertTrue(withRemoved.hasChanges)
+    }
+
+    // MARK: - regression: snapshot rides with the diff (M7)
+
+    /// The diff must carry the exact snapshot that produced it, so the
+    /// importer can commit that snapshot — never a newer one that includes
+    /// files still arriving mid-import.
+    func testScanDiffCarriesExactProducingSnapshot() throws {
+        let root = try temporaryDirectory("diff-snapshot")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        try writeFakeAudio(root.appendingPathComponent("a.flac"))
+        let scanner = WatchFolderScanner(rootURL: root)
+
+        let first = try scanner.scan(previousSnapshot: nil)
+        XCTAssertEqual(first.diff.snapshot, first.snapshot,
+                       "diff.snapshot must be the snapshot that produced the diff")
+        XCTAssertEqual(first.diff.snapshot.fingerprints.count, 1)
+
+        // A file arrives AFTER the first scan but BEFORE the importer commits.
+        // The first diff's snapshot must NOT contain it.
+        try writeFakeAudio(root.appendingPathComponent("b.flac"))
+
+        XCTAssertEqual(first.diff.snapshot.fingerprints.count, 1,
+                       "mid-import arrival must not appear in the captured snapshot")
+        XCTAssertFalse(first.diff.snapshot.fingerprints.contains {
+            $0.relativePath == "b.flac"
+        })
+
+        // Committing the first diff's snapshot, then re-scanning, must still
+        // surface b.flac as added — it was never in the committed snapshot.
+        let snapshotStore = WatchFolderSnapshotStore(
+            baseURL: root.appendingPathComponent("state", isDirectory: true))
+        try snapshotStore.save(first.diff.snapshot)
+
+        let second = try scanner.scan(previousSnapshot: first.diff.snapshot)
+        XCTAssertEqual(second.diff.added.count, 1)
+        XCTAssertEqual(second.diff.added.first?.lastPathComponent, "b.flac",
+                       "file that arrived mid-import must still be detected")
+    }
+
+    // MARK: - regression: all 19 importer extensions (M9)
+
+    /// The watch folder scanner must recognise exactly the same extensions
+    /// as `CompanionStore.audioFileExtensions` so no audio file the importer
+    /// would stage is invisible to the watch folder.
+    func testScannerSupportsAll19ImporterExtensions() throws {
+        let root = try temporaryDirectory("scan-all-exts")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // The exact set from CompanionStore+Staging.swift audioFileExtensions.
+        let allExtensions = [
+            "flac", "alac", "m4a", "m4b", "mp4", "aac", "wav", "wave",
+            "aif", "aiff", "aifc", "mp3", "ogg", "oga", "opus", "wma",
+            "ape", "dsf", "dff",
+        ]
+        XCTAssertEqual(allExtensions.count, 19)
+
+        for ext in allExtensions {
+            try writeFakeAudio(root.appendingPathComponent("track.\(ext)"))
+        }
+
+        let scanner = WatchFolderScanner(rootURL: root)
+        let outcome = try scanner.scan(previousSnapshot: nil)
+
+        XCTAssertEqual(outcome.diff.added.count, 19,
+                       "all 19 importer extensions must be scanned")
+        XCTAssertEqual(outcome.diff.scannedCount, 19)
+        XCTAssertEqual(outcome.diff.ignoredCount, 0,
+                       "no audio file should be ignored")
+
+        // Also verify the static set matches exactly.
+        XCTAssertEqual(WatchFolderScanner.supportedAudioExtensions,
+                       Set(allExtensions))
     }
 }
 

@@ -37,6 +37,17 @@ struct MixtapeStudioView: View {
     @State private var statusMessage: String?
     @State private var isShowingArchiveExport = false
     @State private var archiveExportSubject: ArchiveExportSubject?
+    @State private var savedMixtapeURLs: [URL] = []
+
+    /// The directory saved `.denpod-mixtape` files live in, matching the
+    /// companion's On-the-Go import destination.
+    private var mixtapesDirectory: URL {
+        let support = FileManager.default.urls(
+            for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return support.appendingPathComponent("DenPod", isDirectory: true)
+            .appendingPathComponent("Mixtapes", isDirectory: true)
+    }
 
     private var orderedTracks: [DiscoverTrackInfo] {
         DiscoverLibrary.orderedTracks(store.libraryTracks, infos: infos)
@@ -64,6 +75,7 @@ struct MixtapeStudioView: View {
         .background(DenPodTheme.canvas)
         .task {
             ensureTrackSelection()
+            reloadSavedMixtapes()
         }
         .onChange(of: infos.count) { _, _ in
             ensureTrackSelection()
@@ -163,30 +175,69 @@ struct MixtapeStudioView: View {
     }
 
     private var sidesSection: some View {
-        DiscoverBlock(spacing: 18) {
-            CassetteTapeView(document: document, accent: store.accent.color)
+        VStack(alignment: .leading, spacing: 0) {
+            DiscoverBlock(spacing: 18) {
+                CassetteTapeView(document: document, accent: store.accent.color)
 
-            VStack(alignment: .leading, spacing: 14) {
-                sideList(title: "Side A", specs: document.sideA, side: .a)
-                sideList(title: "Side B", specs: document.sideB, side: .b)
+                VStack(alignment: .leading, spacing: 14) {
+                    sideList(title: "Side A", specs: document.sideA, side: .a)
+                    sideList(title: "Side B", specs: document.sideB, side: .b)
+                }
+
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Total \(DiscoverFormat.clock(seconds: document.sideADurationSeconds + document.sideBDurationSeconds))")
+                        .font(DenPodTheme.infoFont)
+                        .foregroundStyle(DenPodTheme.ink)
+                        .monospacedDigit()
+
+                    Spacer(minLength: 12)
+
+                    DiscoverActionButton(title: "Open .denpod-mixtape…",
+                                         systemImage: "square.and.arrow.down",
+                                         action: openMixtape)
+
+                    DiscoverActionButton(title: "Export .denpod-mixtape",
+                                         systemImage: "square.and.arrow.up",
+                                         action: exportMixtape)
+
+                    DiscoverActionButton(title: "Export Archive & PDF Booklet…",
+                                         systemImage: "archivebox",
+                                         action: exportArchive)
+                        .disabled(document.sideA.isEmpty && document.sideB.isEmpty)
+                }
             }
 
-            HStack(alignment: .firstTextBaseline) {
-                Text("Total \(DiscoverFormat.clock(seconds: document.sideADurationSeconds + document.sideBDurationSeconds))")
-                    .font(DenPodTheme.infoFont)
-                    .foregroundStyle(DenPodTheme.ink)
-                    .monospacedDigit()
+            savedMixtapesSection
+        }
+    }
 
-                Spacer(minLength: 12)
+    /// M8: a calm list of previously saved `.denpod-mixtape` files so
+    /// On-the-Go imports and earlier exports are immediately openable.
+    private var savedMixtapesSection: some View {
+        DiscoverBlock(spacing: 10) {
+            DiscoverBlockHeader(title: "Saved Mixtapes") {
+                DiscoverMetaText(DiscoverFormat.countText(savedMixtapeURLs.count, singular: "mixtape"))
+            }
 
-                DiscoverActionButton(title: "Export .denpod-mixtape",
-                                     systemImage: "square.and.arrow.up",
-                                     action: exportMixtape)
-
-                DiscoverActionButton(title: "Export Archive & PDF Booklet…",
-                                     systemImage: "archivebox",
-                                     action: exportArchive)
-                    .disabled(document.sideA.isEmpty && document.sideB.isEmpty)
+            if savedMixtapeURLs.isEmpty {
+                DiscoverEmptyState(
+                    title: "No saved mixtapes yet",
+                    message: "Export a mixtape or import one from On-the-Go to see it here."
+                )
+            } else {
+                ForEach(savedMixtapeURLs, id: \.path) { url in
+                    HStack(alignment: .firstTextBaseline, spacing: 12) {
+                        Text(url.deletingPathExtension().lastPathComponent)
+                            .font(DenPodTheme.infoFont)
+                            .foregroundStyle(DenPodTheme.ink)
+                            .lineLimit(1)
+                        Spacer(minLength: 12)
+                        DiscoverActionButton(title: "Open", small: true) {
+                            openMixtape(at: url)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
             }
         }
     }
@@ -309,6 +360,47 @@ struct MixtapeStudioView: View {
         }
     }
 
+    private func reloadSavedMixtapes() {
+        let manager = FileManager.default
+        guard let contents = try? manager.contentsOfDirectory(
+            at: mixtapesDirectory,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles])
+        else {
+            savedMixtapeURLs = []
+            return
+        }
+        savedMixtapeURLs = contents
+            .filter { $0.pathExtension == "denpod-mixtape" }
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+    }
+
+    /// M8: open a `.denpod-mixtape` file chosen through a panel.
+    private func openMixtape() {
+        let panel = NSOpenPanel()
+        panel.title = "Open Mixtape"
+        panel.prompt = "Open"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.init(filenameExtension: "denpod-mixtape") ?? .json]
+        panel.directoryURL = mixtapesDirectory
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        openMixtape(at: url)
+    }
+
+    /// Load a `.denpod-mixtape` file into the studio.
+    private func openMixtape(at url: URL) {
+        do {
+            let data = try Data(contentsOf: url)
+            document = try MixtapeDocument.importData(data)
+            statusMessage = "Opened “\(document.title)”."
+            ensureTrackSelection()
+        } catch {
+            statusMessage = "Couldn’t open the mixtape: \(error.localizedDescription)"
+        }
+    }
+
     private func exportMixtape() {
         do {
             let data = try document.exportData()
@@ -321,6 +413,7 @@ struct MixtapeStudioView: View {
             guard panel.runModal() == .OK, let url = panel.url else { return }
             try data.write(to: url, options: .atomic)
             statusMessage = "Exported \(url.lastPathComponent)."
+            reloadSavedMixtapes()
         } catch {
             statusMessage = "Couldn’t export the mixtape: \(error.localizedDescription)"
         }

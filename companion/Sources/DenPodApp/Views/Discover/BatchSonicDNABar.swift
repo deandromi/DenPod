@@ -23,6 +23,9 @@ public struct BatchSonicDNABar: View {
                     .font(DenPodTheme.nameFont)
                     .foregroundStyle(DenPodTheme.ink)
 
+                // The budget picker stays enabled during a run so the person
+                // can retune concurrency live — the analyzer's permit gate
+                // picks up the new budget on the next poll.
                 Picker("CPU budget", selection: Binding(
                     get: { store.batchAnalysisBudget },
                     set: { budget in
@@ -36,12 +39,18 @@ public struct BatchSonicDNABar: View {
                 .labelsHidden()
                 .pickerStyle(.segmented)
                 .frame(width: 240)
-                .disabled(isRunning)
+                .disabled(store.isPreparingBatchSonicDNA)
                 .help("Quiet uses one worker, Balanced two, Fast four")
 
                 Spacer(minLength: 12)
 
                 actionButtons
+            }
+
+            if store.isPreparingBatchSonicDNA {
+                Text("Hashing library files…")
+                    .font(DenPodTheme.infoFont)
+                    .foregroundStyle(DenPodTheme.ink)
             }
 
             if let progress = store.batchAnalysisProgress, progress.total > 0 {
@@ -81,7 +90,12 @@ public struct BatchSonicDNABar: View {
 
     @ViewBuilder
     private var actionButtons: some View {
-        if isRunning {
+        if store.isPreparingBatchSonicDNA {
+            Button("Cancel") {
+                Task { @MainActor in await store.cancelBatchSonicDNA() }
+            }
+            .buttonStyle(.glass)
+        } else if isRunning {
             if isPaused {
                 Button("Resume") {
                     Task { @MainActor in await store.resumeBatchSonicDNA() }

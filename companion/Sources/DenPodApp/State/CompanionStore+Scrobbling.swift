@@ -321,6 +321,16 @@ extension CompanionStore {
         lastStateLogSnapshot = snapshot
         lastHistoryIndexTracks = tracks
 
+        // Sync the iPod's own 6-level volume limit from the 0xDF state log
+        // when the person has not edited it on the Mac this session, so a
+        // device-chosen ceiling (e.g. 60%) survives the next Mac settings sync.
+        if let deviceLimit = snapshot.volumeLimitLevel,
+           !dirtySettingsFields.contains(.volumeLimit) {
+            isApplyingDeviceSettings = true
+            volumeLimitLevel = deviceLimit
+            isApplyingDeviceSettings = false
+        }
+
         // V12: a pin-save failure is surfaced in the status, never swallowed
         // into a silent 0 — the scrobbles still import, but the person is
         // told the pins did not persist.

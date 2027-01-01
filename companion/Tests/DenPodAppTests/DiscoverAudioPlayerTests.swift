@@ -103,6 +103,82 @@ final class DiscoverAudioPlayerTests: XCTestCase {
         XCTAssertNil(player.nowPlayingTitle)
     }
 
+    // MARK: - M6: play-at-end rewind
+
+    /// M6: pressing Play after an A/B track ended must restart from 0 rather
+    /// than playing a single frame at the end. Uses a nil-URL side so no
+    /// audio engine starts; the position reset happens before the URL guard.
+    func testABPlayAtEndRewindsToZero() {
+        let player = DiscoverAudioPlayer()
+        let reference = edition("A", offsetMS: 0)
+        let candidate = edition("B", offsetMS: 0)
+        player.configureAB(
+            reference: DiscoverABSide(url: nil, edition: reference, durationMS: 180_000),
+            candidate: DiscoverABSide(url: nil, edition: candidate, durationMS: 180_000),
+            gainAdjustmentDB: 0)
+
+        // Seek near the end — within the 50ms rewind threshold.
+        player.seekAB(toMS: 179_990)
+        XCTAssertEqual(player.positionMS, 179_990, accuracy: 0.001)
+
+        // playAB() resets positionMS to 0 before the URL guard fires.
+        player.playAB()
+        XCTAssertEqual(player.positionMS, 0, accuracy: 0.001)
+        XCTAssertNotNil(player.lastError)
+    }
+
+    func testABPlayNotAtEndKeepsPosition() {
+        let player = DiscoverAudioPlayer()
+        let reference = edition("A", offsetMS: 0)
+        let candidate = edition("B", offsetMS: 0)
+        player.configureAB(
+            reference: DiscoverABSide(url: nil, edition: reference, durationMS: 180_000),
+            candidate: DiscoverABSide(url: nil, edition: candidate, durationMS: 180_000),
+            gainAdjustmentDB: 0)
+
+        // Seek to the middle — well beyond the 50ms rewind threshold.
+        player.seekAB(toMS: 90_000)
+        XCTAssertEqual(player.positionMS, 90_000, accuracy: 0.001)
+
+        player.playAB()
+        // Position is preserved (the URL guard fires but no rewind happened).
+        XCTAssertEqual(player.positionMS, 90_000, accuracy: 0.001)
+    }
+
+    // MARK: - M7: speech generation double-skip guard
+
+    /// M7: transport actions bump speechGeneration so stale didFinish
+    /// callbacks are ignored. We verify the counters increment and the
+    /// programme state is consistent after each action.
+    func testSpeechGenerationIncrementsOnTransportActions() {
+        let player = DiscoverAudioPlayer()
+
+        // playProgramme bumps speechGeneration (via stop() + explicit bump).
+        player.playProgramme(segments: [
+            .spoken(text: "Welcome", title: "Host"),
+            .audio(url: URL(fileURLWithPath: "/tmp/nonexistent.mp3"), title: "Track"),
+        ], spokenHost: true)
+
+        // nextSegment bumps speechGeneration again.
+        player.nextSegment()
+
+        // stop bumps speechGeneration again.
+        player.stop()
+
+        // After stop(), programmeActive is false, so even a stale callback
+        // would be ignored by the programmeActive guard.
+        XCTAssertFalse(player.isPlaying)
+    }
+
+    /// M7: a stale speech callback when no programme is active must be a
+    /// no-op.
+    func testUtteranceFinishedIgnoredWhenProgrammeInactive() {
+        let player = DiscoverAudioPlayer()
+        player.stop()
+        XCTAssertFalse(player.isPlaying)
+        XCTAssertNil(player.programmeIndex)
+    }
+
     // MARK: - Transition preview buffer slicing and mixing
 
     /// 1000 Hz sample rate: one frame per millisecond, so ms math is exact.

@@ -74,6 +74,10 @@ struct AlignmentResultView: View {
     let isActive: Bool
 
     @State private var player = DiscoverAudioPlayer()
+    /// M5: the slider's in-flight drag position. While dragging, the slider
+    /// shows this value instead of the player's; the seek is committed only
+    /// when the drag ends, so dragging never re-opens the file per pixel.
+    @State private var scrubDragMS: Double?
 
     private var activeID: String {
         player.abActiveEditionID ?? result.referenceEdition.id
@@ -140,6 +144,7 @@ struct AlignmentResultView: View {
     }
 
     private func configurePlayer() {
+        scrubDragMS = nil
         player.configureAB(
             reference: DiscoverABSide(url: referenceURL,
                                       edition: result.referenceEdition,
@@ -174,9 +179,15 @@ struct AlignmentResultView: View {
             .accessibilityLabel("Active edition for live A/B playback")
 
             Slider(value: Binding(
-                get: { player.positionMS },
-                set: { player.seekAB(toMS: $0) }
-            ), in: 0...Double(max(1_000, previewDurationMS(for: activeID))))
+                get: { scrubDragMS ?? player.positionMS },
+                set: { scrubDragMS = $0 }
+            ), in: 0...Double(max(1_000, previewDurationMS(for: activeID))),
+            onEditingChanged: { editing in
+                if !editing, let dragMS = scrubDragMS {
+                    scrubDragMS = nil
+                    player.seekAB(toMS: dragMS)
+                }
+            })
                 .frame(maxWidth: 460)
                 .accessibilityLabel("A/B playback position")
 

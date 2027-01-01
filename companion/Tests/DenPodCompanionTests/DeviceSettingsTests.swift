@@ -64,7 +64,7 @@ final class DeviceSettingsTests: XCTestCase {
         XCTAssertEqual(bytes[9], 2) // 30s backlight
         XCTAssertEqual(bytes[10], 1) // shuffle
         XCTAssertEqual(bytes[11], 2) // repeat one
-        XCTAssertEqual(bytes[12], 1) // volume limit
+        XCTAssertEqual(bytes[12], 1) // volume limit: legacy On = the 80% cap
         XCTAssertEqual(bytes[13], 4) // jazz
         XCTAssertEqual(bytes[14], 180)
         XCTAssertEqual(bytes[15], 1) // album view list
@@ -305,13 +305,12 @@ final class DeviceSettingsTests: XCTestCase {
         }
     }
 
-    func testDecodeRejectsAVolumeLimitByteAboveOneLikeTheFirmware() throws {
-        // den_prefs_decode_settings_bin refuses bytes[12] > 1: the wire
-        // format carries the legacy Off/On flag even though the device's own
-        // settings row cycles six levels from its state log. The companion
-        // refuses the same bytes rather than writing a level the firmware
-        // would reject whole-blob.
-        for invalid: UInt8 in [2, 5, 255] {
+    func testDecodeRejectsAVolumeLimitByteAboveFive() throws {
+        // The wire domain is the six VolumeLimitLevel cases (0...5, bounded
+        // by DEN_PREFS_VOLUME_LIMIT_LEVELS in firmware/den_prefs.h). A byte
+        // above 5 is refused rather than clamped to a guessed level, exactly
+        // as an unknown playback-speed byte is.
+        for invalid: UInt8 in [6, 7, 255] {
             var bytes = [UInt8](DeviceSettings().encodeBinary())
             bytes[DeviceSettings.volumeLimitByteOffset] = invalid
             let crc = RecordCRC32C.checksum(bytes[0..<60], seed: 0)
@@ -322,15 +321,93 @@ final class DeviceSettingsTests: XCTestCase {
                                .invalidField("volumeLimit"))
             }
         }
-        // 0 and 1 remain the accepted domain.
-        for valid: UInt8 in [0, 1] {
-            var bytes = [UInt8](DeviceSettings().encodeBinary())
-            bytes[DeviceSettings.volumeLimitByteOffset] = valid
-            let crc = RecordCRC32C.checksum(bytes[0..<60], seed: 0)
-            RecordBytes.put(crc, into: &bytes, at: 60)
-            XCTAssertEqual(try DeviceSettings.decodeBinary(Data(bytes)).volumeLimit,
-                           valid == 1)
+    }
+
+    func testVolumeLimitLevelRoundTripsEveryCaseThroughBinaryAndJSON() throws {
+        let cases = DeviceSettings.VolumeLimitLevel.allCases
+        XCTAssertEqual(cases.map(\.rawValue), [0, 1, 2, 3, 4, 5])
+        // Declaration order follows the wire index; the picker's order is Off
+        // then the caps ascending by percentage.
+        XCTAssertEqual(DeviceSettings.VolumeLimitLevel.orderedCases,
+                       [.off, .percent60, .percent70, .percent80, .percent85, .percent90])
+        XCTAssertEqual(cases.map(\.displayName),
+                       ["Off", "80%", "60%", "70%", "85%", "90%"])
+        XCTAssertEqual(DeviceSettings().volumeLimitLevel, .off)
+        XCTAssertFalse(DeviceSettings().volumeLimit)
+
+        for level in cases {
+            let settings = DeviceSettings(volumeLimitLevel: level)
+            let bytes = settings.encodeBinary()
+            XCTAssertEqual(bytes.count, 64)
+            XCTAssertEqual(bytes[DeviceSettings.volumeLimitByteOffset], level.rawValue)
+            XCTAssertEqual(try DeviceSettings.decodeBinary(bytes), settings)
+            XCTAssertEqual(try DeviceSettings.decodeBinary(bytes).volumeLimitLevel, level)
+            // The computed Bool agrees with the level in both directions.
+            XCTAssertEqual(settings.volumeLimit, level != .off)
+
+            let json = try JSONEncoder().encode(settings)
+            XCTAssertEqual(try JSONDecoder().decode(DeviceSettings.self, from: json),
+                           settings)
+            let text = String(decoding: json, as: UTF8.self)
+            XCTAssertTrue(text.contains("\"volumeLimitLevel\""))
+            // The legacy Off/On key rides along so an older companion can
+            // still read the file.
+            XCTAssertTrue(text.contains("\"volumeLimit\""))
         }
+    }
+
+    func testLegacyVolumeLimitBoolAndJSONStayCompatible() throws {
+        // The legacy init label: "on" has always meant the 80% cap on the
+        // wire, so old callers keep their exact byte.
+        XCTAssertEqual(DeviceSettings(volumeLimit: true).volumeLimitLevel, .percent80)
+        XCTAssertEqual(DeviceSettings(volumeLimit: false).volumeLimitLevel, .off)
+        XCTAssertEqual(
+            DeviceSettings(volumeLimit: true).encodeBinary()[DeviceSettings.volumeLimitByteOffset],
+            1)
+        // An explicit level wins over the legacy Bool.
+        XCTAssertEqual(
+            DeviceSettings(volumeLimit: true, volumeLimitLevel: .percent60).volumeLimitLevel,
+            .percent60)
+        // The computed Bool writes back through the level.
+        var settings = DeviceSettings()
+        settings.volumeLimit = true
+        XCTAssertEqual(settings.volumeLimitLevel, .percent80)
+        settings.volumeLimit = false
+        XCTAssertEqual(settings.volumeLimitLevel, .off)
+
+        // A settings.json written by an older companion carries only the Bool.
+        var object = try XCTUnwrap(
+            JSONSerialization.jsonObject(
+                with: JSONEncoder().encode(DeviceSettings(volumeLimitLevel: .percent90)))
+            as? [String: Any])
+        object.removeValue(forKey: "volumeLimitLevel")
+        object["volumeLimit"] = true
+        let legacy = try JSONDecoder().decode(DeviceSettings.self,
+                                              from: JSONSerialization.data(withJSONObject: object))
+        XCTAssertEqual(legacy.volumeLimitLevel, .percent80)
+        XCTAssertTrue(legacy.volumeLimit)
+
+        // Neither key present: Off.
+        object.removeValue(forKey: "volumeLimit")
+        let absent = try JSONDecoder().decode(DeviceSettings.self,
+                                              from: JSONSerialization.data(withJSONObject: object))
+        XCTAssertEqual(absent.volumeLimitLevel, .off)
+
+        // Both keys present: the explicit level wins over the legacy Bool.
+        object["volumeLimit"] = false
+        object["volumeLimitLevel"] = 4
+        let both = try JSONDecoder().decode(DeviceSettings.self,
+                                            from: JSONSerialization.data(withJSONObject: object))
+        XCTAssertEqual(both.volumeLimitLevel, .percent85)
+        XCTAssertTrue(both.volumeLimit)
+
+        // A file this companion writes carries the level's raw value and the
+        // legacy Bool, so both directions of the wire agree.
+        let encoded = try JSONEncoder().encode(DeviceSettings(volumeLimitLevel: .percent60))
+        let newObject = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(newObject["volumeLimitLevel"] as? Int, 2)
+        XCTAssertEqual(newObject["volumeLimit"] as? Bool, true)
     }
 
     func testJSONWithoutPlaybackSpeedDefaultsToNormal() throws {

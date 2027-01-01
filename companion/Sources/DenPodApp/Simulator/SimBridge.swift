@@ -70,6 +70,19 @@ public enum SimScreen: UInt32, CaseIterable, Identifiable, Sendable {
     case charging = 15
     case sync = 16
     case error = 17
+    case games = 18
+    case game2048 = 19
+    case sudoku = 20
+    case needle = 21
+    case chess = 22
+    case timeline = 23
+    case solitaire = 24
+    case minesweeper = 25
+    case othello = 26
+    case snake = 27
+    case connect4 = 28
+    case tetris = 29
+    case memory = 30
 
     public var id: UInt32 { rawValue }
 
@@ -92,6 +105,19 @@ public enum SimScreen: UInt32, CaseIterable, Identifiable, Sendable {
         case .charging: return "Charging"
         case .sync: return "Syncing"
         case .error: return "Error"
+        case .games: return "Games"
+        case .game2048: return "2048"
+        case .sudoku: return "Sudoku"
+        case .needle: return "Needle Drop"
+        case .chess: return "Chess"
+        case .timeline: return "Music Timeline"
+        case .solitaire: return "Solitaire"
+        case .minesweeper: return "Minesweeper"
+        case .othello: return "Othello"
+        case .snake: return "Snake"
+        case .connect4: return "Connect Four"
+        case .tetris: return "Tetris"
+        case .memory: return "Cover Memory"
         }
     }
 }

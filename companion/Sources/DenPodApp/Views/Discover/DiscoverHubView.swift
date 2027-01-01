@@ -328,6 +328,11 @@ public enum DiscoverSection: String, CaseIterable, Identifiable, Sendable {
 public struct DiscoverHubView: View {
     @Environment(CompanionStore.self) private var store
     @State private var section: DiscoverSection = .journey
+    /// L9: set once the person dismisses the On-the-Go strip so it does not
+    /// stay pinned forever.
+    @State private var onTheGoDismissed = false
+    /// L9: inline confirmation shown after a successful import.
+    @State private var onTheGoConfirmation: String?
 
     public init() {}
 
@@ -402,11 +407,23 @@ public struct DiscoverHubView: View {
     /// iPod — the strip says so in plain words.
     @ViewBuilder
     private var onTheGoStrip: some View {
-        if !store.onTheGoHashes.isEmpty {
+        if !store.onTheGoHashes.isEmpty && !onTheGoDismissed {
             VStack(alignment: .leading, spacing: 10) {
-                Text("On-the-Go from iPod")
-                    .font(DenPodTheme.headingFont)
-                    .foregroundStyle(DenPodTheme.ink)
+                HStack(alignment: .firstTextBaseline) {
+                    Text("On-the-Go from iPod")
+                        .font(DenPodTheme.headingFont)
+                        .foregroundStyle(DenPodTheme.ink)
+
+                    Spacer(minLength: 12)
+
+                    Button("Dismiss") {
+                        onTheGoDismissed = true
+                        onTheGoConfirmation = nil
+                    }
+                    .buttonStyle(.glass)
+                    .controlSize(.small)
+                    .font(DenPodTheme.metaFont)
+                }
 
                 Text(onTheGoDetail)
                     .font(DenPodTheme.infoFont)
@@ -416,14 +433,23 @@ public struct DiscoverHubView: View {
                 HStack(spacing: 12) {
                     Button("Import as Playlist") {
                         store.importOnTheGoAsPlaylist(name: "On-the-Go from iPod")
+                        onTheGoConfirmation = store.statusMessage
                     }
                     .buttonStyle(.glassProminent)
                     .tint(store.accent.color)
 
                     Button("Import as Mixtape") {
                         store.importOnTheGoAsMixtape(title: "On-the-Go from iPod")
+                        onTheGoConfirmation = store.statusMessage
                     }
                     .buttonStyle(.glass)
+                }
+
+                if let onTheGoConfirmation {
+                    Text(onTheGoConfirmation)
+                        .font(DenPodTheme.metaFont)
+                        .foregroundStyle(DenPodTheme.roomSync)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .padding(.horizontal, 28)

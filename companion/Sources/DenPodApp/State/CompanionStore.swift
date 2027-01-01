@@ -157,8 +157,13 @@ public final class CompanionStore {
     public var volume255: UInt8 = 200 {
         didSet { noteSettingsFieldEdited(.volume) }
     }
-    public var volumeLimitEnabled: Bool = false {
+    public var volumeLimitLevel: DeviceSettings.VolumeLimitLevel = .off {
         didSet { noteSettingsFieldEdited(.volumeLimit) }
+    }
+    /// Legacy boolean bridge over `volumeLimitLevel` (`true` maps to `.percent80`).
+    public var volumeLimitEnabled: Bool {
+        get { volumeLimitLevel != .off }
+        set { volumeLimitLevel = newValue ? .percent80 : .off }
     }
     /// The playback rate written to `settings.bin` byte 36 — the firmware's
     /// five levels, `DeviceSettings.DevicePlaybackSpeed`. Like every settings
@@ -350,9 +355,23 @@ public final class CompanionStore {
     /// the diff is always computed against the last committed snapshot, so
     /// un-imported files stay listed until the person imports them.
     public internal(set) var watchInboxURLs: [URL] = []
+    /// The exact snapshot that produced `watchInboxURLs`. Captured alongside
+    /// the URLs so `importWatchFolderInbox()` commits the snapshot that
+    /// produced them — never a newer one that includes files still arriving.
+    public internal(set) var watchInboxSnapshot: WatchFolderSnapshot?
+    /// Relative paths the last scan found missing from the watched folder.
+    /// Surfaced so the person can prune staged tracks whose files are gone.
+    public internal(set) var watchRemovedPaths: [String] = []
+    /// Non-audio entries the last scan skipped, so the person knows why
+    /// some files did not appear in the inbox.
+    public internal(set) var watchIgnoredCount: Int = 0
     public internal(set) var watchFolderStatus: String?
     public internal(set) var isScanningWatchFolder = false
     public internal(set) var isWatchingFolderAutomatically = false
+    /// Single-flight guard for `importWatchFolderInbox()`. Set synchronously
+    /// before the first await so a second import press is refused rather
+    /// than interleaving its snapshot commit with the first.
+    public internal(set) var isImportingWatchInbox: Bool = false
 
     /// The live batch Sonic DNA progress, nil until a batch has started.
     public internal(set) var batchAnalysisProgress: BatchAnalysisProgress?
@@ -360,11 +379,23 @@ public final class CompanionStore {
     /// retuned to through `setBatchBudget(_:)`.
     public internal(set) var batchAnalysisBudget: BatchAnalysisBudget = .balanced
     public internal(set) var batchAnalysisStatus: String?
+    /// True while `startBatchSonicDNA` is hashing library files to build the
+    /// work list, before the analyzer itself starts. The Cancel button stays
+    /// live during this phase.
+    public internal(set) var isPreparingBatchSonicDNA: Bool = false
+    /// Bumped whenever the local Sonic DNA cache gains a profile or a batch
+    /// run finishes, so open Discover views (Mood Compass, Journey, Find
+    /// Similar) refresh immediately instead of waiting for a manual reload.
+    public internal(set) var sonicDNAGeneration: Int = 0
+    /// Bumped by the Tag Editor and Archaeology when library metadata
+    /// changes, so open views refresh live.
+    public internal(set) var tagEditGeneration: Int = 0
 
     @ObservationIgnored var watchFolderMonitor: LibraryWatchFolderMonitor?
     @ObservationIgnored var watchFolderMonitorPath: String?
     @ObservationIgnored var batchAnalyzer: BatchSonicDNAAnalyzer?
     @ObservationIgnored var batchRunInFlight = false
+    @ObservationIgnored var batchPreparingTask: Task<[BatchAnalysisItem], Never>?
 
     /// Where §7.8's startup check looks for a release when the environment does
     /// not point somewhere else: the manifest published with the project's
