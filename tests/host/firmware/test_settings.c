@@ -147,7 +147,7 @@ static int case_all_seven_are_restored(void)
     CHECK_EQ(den_ui_router_repeat(&app.ui_router), DEN_UI_NP_REPEAT_ALL);
     CHECK_EQ(den_ui_router_volume_limit(&app.ui_router), 1u);
     CHECK_STR(app.ui_router.setting_rows[DEN_UI_ROUTER_ROW_VOLUME_LIMIT].value,
-              "On");
+              "80%");
     CHECK_EQ(den_ui_router_eq_preset(&app.ui_router), 3u);
     CHECK_EQ(app.ui_router.now_playing.volume_255, 200u);
 
@@ -599,7 +599,7 @@ static int case_invalid_settings_are_refused_atomically(void)
         uint8_t value;
     } invalid[] = {
         { 8u, 5u }, { 9u, 5u }, { 10u, 2u }, { 11u, 3u },
-        { 12u, 2u }, { 13u, 7u }, { 15u, 2u }, { 16u, 2u },
+        { 12u, 6u }, { 13u, 7u }, { 15u, 2u }, { 16u, 2u },
         { 17u, 3u }, { 23u, 5u }, { 32u, 11u }, { 33u, 2u },
         { 34u, 2u }, { 35u, 3u }
     };

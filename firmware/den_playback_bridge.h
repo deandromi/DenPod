@@ -329,6 +329,11 @@ typedef struct den_playback_bridge
     uint8_t rooms_enabled;
     uint8_t room_restore_failed;
     uint8_t queue_refresh_pending;
+    /* The scroll position the materialised queue window was built at
+     * (den_playback_queue_sync_ui writes both back clamped), so a service
+     * pass can tell a wheel scroll from a parked selection cheaply. */
+    uint32_t queue_synced_selected;
+    uint32_t queue_synced_first;
     uint8_t room_saved_id;
     uint8_t room_save_pending;
     den_time_t room_save_since;

@@ -21,6 +21,7 @@
 
 #include "den_library_bridge.h"
 #include "den_playback_bridge.h"
+#include "den_playback_queue.h"
 
 #include "den_app_power.h"
 
@@ -166,6 +167,15 @@ static int app_wheel(den_app *app, int32_t rows)
     uint8_t moved = 0u;
     while (left-- > 0u)
         app_dispatch(app, event, &moved);
+    if (moved && (app->playback != NULL)
+        && (router->active == DEN_UI_SCREEN_NOW_PLAYING)
+        && (np->view == DEN_UI_NP_VIEW_QUEUE))
+    {
+        /* The router walks queue_selected/queue_first across the whole run,
+         * past the materialised 32-row window: re-base the window around
+         * the selection so the drawn rows never fall outside it. */
+        den_playback_queue_sync_ui_if_scrolled(app->playback);
+    }
     if (moved)
         den_ui_motion_turn(&app->ui_frame.motion, router, rows, den_time_now());
     return moved;
@@ -297,6 +307,24 @@ static int app_play_hold(den_app *app)
                 !den_playback_bridge_queue_play_or_append_track(app->playback, track, 0u))
                 return 0;
         }
+        else if (router->active == DEN_UI_SCREEN_PODCAST_DETAIL &&
+                 app->podcast_detail.selected < den_library_bridge_podcast_track_count(library))
+        {
+            /* An episode is spoken audio, as den_playback_bridge_select_podcast
+             * marks it, so the run keeps its §6.8 resume record. */
+            if (den_library_bridge_copy_podcast_tracks(library, app->podcast_detail.selected,
+                                                       &track, 1u) != 1u ||
+                !den_playback_bridge_queue_play_or_append_track(app->playback, track, 1u))
+                return 0;
+        }
+        else if (router->active == DEN_UI_SCREEN_AUDIOBOOK_DETAIL &&
+                 app->audiobook_detail.selected < den_library_bridge_audiobook_track_count(library))
+        {
+            if (den_library_bridge_copy_audiobook_tracks(library, app->audiobook_detail.selected,
+                                                         &track, 1u) != 1u ||
+                !den_playback_bridge_queue_play_or_append_track(app->playback, track, 1u))
+                return 0;
+        }
     }
     app_dispatch(app, DEN_UI_INPUT_PLAY_HOLD, &changed);
     return changed;
@@ -372,8 +400,35 @@ static void handle_games_input(den_app *app, den_input_event ev, uint8_t *handle
         break;
     }
 
-    app->menu_down = app->play_down = 0u;
+    app->play_down = 0u;
     app->prev_down = app->next_down = 0u;
+
+    /* Menu hold timing, mirroring handle_menu: the press edge in the chain
+     * below keeps its exact existing meaning (one pop), and 750 ms still
+     * down dispatches DEN_UI_INPUT_MENU_HOLD once, which returns to Root
+     * from any of the twelve games. Timed here, before the chain, so a
+     * simultaneous second button keeps its own edge. */
+    if (ev.pressed & DEN_INPUT_BTN_MENU)
+    {
+        app->menu_down = 1u;
+        app->menu_down_at = den_time_now();
+        app->menu_hold_fired = 0u;
+    }
+    else if ((ev.down & DEN_INPUT_BTN_MENU) && app->menu_down)
+    {
+        if ((app->menu_hold_fired == 0u)
+            && (den_time_since(app->menu_down_at) >= DEN_APP_MENU_HOLD_US))
+        {
+            app->menu_hold_fired = 1u;
+            app_dispatch(app, DEN_UI_INPUT_MENU_HOLD, handled);
+        }
+    }
+    else if (app->menu_down && !(ev.down & DEN_INPUT_BTN_MENU))
+    {
+        app->menu_down = 0u;
+        app->menu_hold_fired = 0u;
+    }
+
     if (ev.pressed & DEN_INPUT_BTN_CENTRE)
     {
         app->centre_down = 1u;

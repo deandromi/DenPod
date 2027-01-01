@@ -311,17 +311,19 @@ static int case_the_wheel_reaches_the_analog_stage(void)
     CHECK_EQ(app.ui_router.now_playing.volume_visible, 0u);
     CHECK_EQ(bridge.vol_overlay_until_us, 0u);
 
-    /* Each ceiling caps the requested knob before the analog ladder. */
+    /* Each ceiling caps the requested knob before the analog ladder and
+     * pulls the knob down with it: the bar never claims a volume above
+     * the cap the codec actually plays at. */
     static const uint8_t caps[] = { 255u, 204u, 153u, 178u, 216u, 229u };
-    app.ui_router.now_playing.volume_255 = 255u;
     app.ui_router.now_playing.volume_visible = 1u;
     for (uint8_t level = 0u; level < sizeof caps; ++level)
     {
+        app.ui_router.now_playing.volume_255 = 255u;
         CHECK_EQ(den_ui_router_set_volume_limit_level(&app.ui_router, level), DEN_OK);
         den_playback_bridge_service(&bridge);
         CHECK_EQ(codec.limit_enabled, 0u);
         CHECK_EQ(codec.volume, caps[level]);
-        CHECK_EQ(app.ui_router.now_playing.volume_255, 255u);
+        CHECK_EQ(app.ui_router.now_playing.volume_255, caps[level]);
     }
     return 0;
 }

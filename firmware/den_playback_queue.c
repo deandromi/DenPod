@@ -12,6 +12,10 @@
 #include "den_model_queue.h"
 #include "den_time.h"
 
+/* One screen (DEN_UI_NP_QUEUE_ROWS rows): how close to a materialised
+ * window's edge the selection may come before the window is re-based. */
+#define DEN_PLAYBACK_QUEUE_EDGE 4u
+
 void den_playback_queue_set_premiere(den_playback_bridge *b, uint8_t active)
 {
     if (b->app != NULL && b->app->ui_router.now_playing.premiere_mode != active)
@@ -115,6 +119,8 @@ void den_playback_queue_sync_ui(den_playback_bridge *b)
         base = upcoming - window;
     b->app->ui_router.now_playing.queue_selected = selected;
     b->app->ui_router.now_playing.queue_first = first;
+    b->queue_synced_selected = selected;
+    b->queue_synced_first = first;
 
     for (i = 0u; i < window; ++i)
     {
@@ -178,6 +184,52 @@ void den_playback_queue_sync_ui(den_playback_bridge *b)
         b->app->ui_router.now_playing.queue_carrying = 0u;
         b->app->ui_router.now_playing.queue_base = 0u;
         b->app->ui_router.now_playing.queue_window = 0u;
+    }
+}
+
+void den_playback_queue_sync_ui_if_scrolled(den_playback_bridge *b)
+{
+    den_ui_now_playing *np;
+    uint32_t base;
+    uint32_t window;
+    uint32_t high;
+    uint32_t selected;
+    uint32_t first;
+
+    if ((b == NULL) || (b->app == NULL))
+        return;
+    if (b->app->ui_router.active != DEN_UI_SCREEN_NOW_PLAYING)
+        return;
+    np = &b->app->ui_router.now_playing;
+    if (np->view != (uint8_t)DEN_UI_NP_VIEW_QUEUE)
+        return;
+    base = np->queue_base;
+    window = np->queue_window;
+    if (window == 0u)
+    {
+        /* Rows to show but nothing materialised yet: publish the window. */
+        if (np->queue_count != 0u)
+            den_playback_queue_sync_ui(b);
+        return;
+    }
+    selected = np->queue_selected;
+    first = np->queue_first;
+    if ((selected == b->queue_synced_selected)
+        && (first == b->queue_synced_first))
+    {
+        /* Parked where the window was built: nothing to re-base. */
+        return;
+    }
+    high = base + window;
+    /* Outside the window, or within one screen of either edge: re-base
+     * around the selection. The near-edge terms are only reached with
+     * selected inside [base, high), so the subtractions cannot wrap. */
+    if ((selected < base) || (selected >= high)
+        || (first < base) || (first >= high)
+        || ((selected - base) < DEN_PLAYBACK_QUEUE_EDGE)
+        || ((high - 1u - selected) < DEN_PLAYBACK_QUEUE_EDGE))
+    {
+        den_playback_queue_sync_ui(b);
     }
 }
 

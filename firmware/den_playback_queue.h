@@ -17,6 +17,14 @@ den_ui_np_repeat den_playback_queue_repeat_for_run(const den_playback_bridge *b)
 
 void den_playback_queue_sync_ui(den_playback_bridge *b);
 
+/* Re-base and re-materialise the 32-row window when the Queue view's scroll
+ * position (queue_selected/queue_first) has left the materialised
+ * [queue_base, queue_base + queue_window) window or come within one screen
+ * of its edge — the draw reads rows through queue_base/queue_window, and a
+ * row outside the window draws blank. A no-op off the Queue view, and while
+ * the scroll position is unchanged since the window was built. */
+void den_playback_queue_sync_ui_if_scrolled(den_playback_bridge *b);
+
 void den_playback_queue_push_history(den_playback_bridge *b, den_model_track track,
                                      uint32_t track_num);
 

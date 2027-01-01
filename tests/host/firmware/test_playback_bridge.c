@@ -2804,6 +2804,137 @@ static int case_long_queue_ui_window_and_row_499(void)
     return 0;
 }
 
+/* The Queue view's wheel walks queue_selected/queue_first across the whole
+ * run, past the materialised 32-row window, and the draw reads rows through
+ * queue_base/queue_window — a row outside the window draws blank. Scrolling
+ * to row 45 of a 60-track queue must re-base the window around the selection
+ * so the rows around row 45 are materialised, not NULL. */
+static int case_queue_scroll_rebases_window_past_row_32(void)
+{
+    struct index_fixture fx;
+    den_model_track run[60];
+    den_model_track w0;
+    den_ui_now_playing *np = &app.ui_router.now_playing;
+    uint32_t i;
+
+    if (open_run_index(&fx, 60u) != 0)
+        return 1;
+    if (fill_run(run, 60u, 0u) != 0)
+        return 1;
+    w0 = run[3]; /* the WAV-format record: the mapped, playable one */
+    map_source(w0, &source);
+
+    CHECK_EQ(den_playback_bridge_queue_play_or_append_track(&bridge, w0, 0u),
+             1);
+    for (i = 0u; i < 60u; ++i)
+    {
+        if (run[i] != w0)
+        {
+            CHECK_EQ(den_playback_bridge_queue_play_or_append_track(
+                         &bridge, run[i], 0u),
+                     1);
+        }
+    }
+    CHECK_EQ(den_model_queue_count(&bridge.queue), 60u);
+    CHECK_EQ(np->queue_count, 59u);
+    CHECK_EQ(np->queue_base, 0u);
+    CHECK_EQ(np->queue_window, DEN_PLAYBACK_UI_QUEUE_WINDOW);
+
+    /* The Queue view is in front and the wheel has walked the selection to
+     * row 45, outside the materialised [0, 32) window. */
+    app.ui_router.active = DEN_UI_SCREEN_NOW_PLAYING;
+    np->view = (uint8_t)DEN_UI_NP_VIEW_QUEUE;
+    np->queue_selected = 45u;
+    np->queue_first = 42u;
+
+    /* One service pass re-bases the window around the selection. */
+    den_playback_bridge_service(&bridge);
+
+    /* Row 45 and its screen neighbours now lie inside the window, so
+     * now_playing_queue_at's own rule (idx within [base, base + window))
+     * answers a materialised row instead of NULL. */
+    CHECK(np->queue_base <= 45u);
+    CHECK(45u < np->queue_base + np->queue_window);
+    CHECK(np->queue != NULL);
+    for (i = 42u; i <= 48u; ++i)
+    {
+        uint32_t local = i - np->queue_base;
+
+        CHECK(local < np->queue_window);
+        CHECK(np->queue[local].title != NULL);
+    }
+    /* The window really re-materialised: row 45's label is its run number,
+     * 47 (base + local + 2). */
+    CHECK(strcmp(bridge.ui_queue_nums[45u - np->queue_base], "47") == 0);
+
+    /* Parked inside the window, further passes leave it alone. */
+    {
+        uint32_t base = np->queue_base;
+        uint32_t window = np->queue_window;
+
+        den_playback_bridge_service(&bridge);
+        CHECK_EQ(np->queue_base, base);
+        CHECK_EQ(np->queue_window, window);
+    }
+
+    index_fixture_free(&fx);
+    return 0;
+}
+
+/* A paused FLAC seek still returns DEN_ERR_BUSY — the landing frame only
+ * arrives once playback resumes — but the clock must not freeze: the target
+ * is mirrored into the model and the Now Playing clock at once, so repeated
+ * Next/Prev scrubs advance the elapsed time and the progress bar while
+ * paused. */
+static int case_paused_flac_scrub_advances_the_clock(void)
+{
+    struct flac_source stream;
+
+    fresh();
+    flac_build_22050_frames(&stream, 64u);
+    stream.bytes[18] = 0x0Bu;
+    stream.bytes[19] = 0xB8u;
+    stream.bytes[20] = 0x02u; /* STREAMINFO rate 48,000 */
+    CHECK_EQ(den_playback_bridge_play(&bridge, DEN_INDEX_FORMAT_FLAC,
+                                      flac_read, &stream, stream.size),
+             DEN_OK);
+    for (uint32_t pass = 0u; pass < 20u && bridge.sample_rate == 0u; ++pass)
+        den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.sample_rate, 48000u);
+
+    /* Pause through the UI's play bit, as the device does. */
+    app.ui_router.now_playing.playing = 1u;
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.running, 1u);
+    app.ui_router.now_playing.playing = 0u;
+    den_playback_bridge_service(&bridge);
+    CHECK_EQ(bridge.running, 0u);
+    CHECK_EQ(bridge.started, 1u);
+
+    /* A current track and a long duration, so the clock and the progress
+     * bar have something to publish across repeated 2 s scrubs. */
+    bridge.current = 1u;
+    bridge.duration_ms = 341000u;
+
+    /* The seek still waits for the landing frame, but the paused clock
+     * moves to the target now. */
+    CHECK_EQ(den_playback_bridge_seek_ms(&bridge, 150000u), DEN_ERR_BUSY);
+    CHECK_EQ(bridge.seek_waiting_for_frame, 1u);
+    CHECK_EQ(den_playback_bridge_elapsed(&bridge), 150000u);
+    CHECK_EQ(app.ui_router.now_playing.progress_255, 112u);
+
+    /* Consecutive scrubs keep advancing the paused clock and the bar. */
+    den_playback_bridge_scrub_step(&bridge, 1, 0u);
+    CHECK_EQ(den_playback_bridge_elapsed(&bridge), 152000u);
+    CHECK_EQ(app.ui_router.now_playing.progress_255, 113u);
+    den_playback_bridge_scrub_step(&bridge, 1, 0u);
+    CHECK_EQ(den_playback_bridge_elapsed(&bridge), 154000u);
+    den_playback_bridge_scrub_step(&bridge, -1, 0u);
+    CHECK_EQ(den_playback_bridge_elapsed(&bridge), 152000u);
+    CHECK_EQ(app.ui_router.now_playing.progress_255, 113u);
+    return 0;
+}
+
 static int case_room_saves_coalesce(void)
 {
     struct index_fixture fixture;
@@ -3501,6 +3632,8 @@ int main(void)
           case_alac_seek_reports_packet_landing },
         { "FLAC seek waits for its decoded landing frame",
           case_flac_seek_waits_for_landing_frame },
+        { "a paused FLAC scrub advances the clock across seeks",
+          case_paused_flac_scrub_advances_the_clock },
         { "a WAV decodes through the ring", case_wav_decodes_through_the_ring },
         { "pause and resume follow the UI", case_pause_and_resume_follow_the_ui },
         { "the equaliser follows the UI curve",
@@ -3595,6 +3728,8 @@ int main(void)
           case_select_copies_window_from_chosen_track },
         { "32-row queue UI window and row 499 without clamping",
           case_long_queue_ui_window_and_row_499 },
+        { "queue scroll past row 32 re-bases the 32-row window",
+          case_queue_scroll_rebases_window_past_row_32 },
         { "room saves coalesce and still flush explicitly", case_room_saves_coalesce },
         { "queue prefs round-trip at 1024 tracks",
           case_queue_prefs_roundtrip_at_1024_tracks },

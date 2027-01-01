@@ -2344,7 +2344,14 @@ static int case_lyric_seek_waits_for_header_and_reports_failure(void)
     CHECK_EQ(den_playback_bridge_elapsed(&playback), 80u);
 
     den_playback_bridge_stop(&playback);
+    /* The stopped track's lyrics are no longer published, and a lyric seek
+     * refused against the stopped stream exits manual browsing instead of
+     * stranding the view on lines that are gone. */
+    CHECK(app.ui_router.now_playing.lyrics == NULL);
+    CHECK_EQ(app.ui_router.now_playing.lyric_count, 0u);
+    app.ui_router.now_playing.lyric_browsing = 1u;
     CHECK_EQ(den_playback_bridge_seek_lyric(&playback, 0u), DEN_ERR_STATE);
+    CHECK_EQ(app.ui_router.now_playing.lyric_browsing, 0u);
     CHECK_EQ(app.ui_router.now_playing.lyric_active, 1u);
 
     CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_NOW_PLAYING), DEN_OK);
@@ -2357,7 +2364,9 @@ static int case_lyric_seek_waits_for_header_and_reports_failure(void)
     wheel_down(DEN_WHEEL_RAW_CENTRE);
     wheel_up(DEN_WHEEL_RAW_CENTRE);
     CHECK_EQ(app.ui_router.now_playing.lyric_active, 1u);
-    CHECK_EQ(app.ui_router.now_playing.lyric_browsing, 1u);
+    /* No lyrics are published, so Centre confirms no line: the pending
+     * flags are consumed and browsing ends. */
+    CHECK_EQ(app.ui_router.now_playing.lyric_browsing, 0u);
     CHECK_EQ(app.ui_router.now_playing.lyric_seek_pending, 0u);
     CHECK_EQ(app.ui_router.similar_play_pending, 0u);
     return 0;

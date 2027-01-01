@@ -648,6 +648,7 @@ den_err den_app_poll_paced(den_app *app, int audio_ready)
     {
         uint32_t dt_ms = (uint32_t)(den_time_since(app->game_tick_at) >> 10);
         uint8_t ticked = 0u;
+        uint8_t realtime = 0u;
 
         switch (app->ui_router.active)
         {
@@ -655,12 +656,14 @@ den_err den_app_poll_paced(den_app *app, int audio_ready)
             if (app->ui_router.snake.paused == 0u
                 && app->ui_router.snake.over == 0u)
             {
+                realtime = 1u;
                 ticked = den_ui_snake_tick(&app->ui_router.snake, dt_ms);
             }
             break;
         case DEN_UI_SCREEN_TETRIS:
             if (app->ui_router.tetris.over == 0u)
             {
+                realtime = 1u;
                 ticked = den_ui_tetris_tick(&app->ui_router.tetris, dt_ms);
             }
             break;
@@ -669,6 +672,13 @@ den_err den_app_poll_paced(den_app *app, int audio_ready)
             break;
         default:
             break;
+        }
+        if (realtime != 0u)
+        {
+            /* An active, unpaused real-time game is engagement, not idle:
+             * refresh the activity stamp on its ticks so the backlight
+             * timeout cannot turn the screen off mid-game. */
+            app->last_activity_us = den_time_now();
         }
         if (ticked != 0u)
         {

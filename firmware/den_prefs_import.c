@@ -299,9 +299,11 @@ den_err den_prefs_decode_settings_bin(const uint8_t *bytes, size_t length,
 
     /* Refuse the whole image before the caller applies its first field. These
      * are the companion's enum and Boolean domains, not values to clamp into
-     * a different setting. Volume is the exception: every uint8_t is valid. */
+     * a different setting. Volume is the exception: every uint8_t is valid.
+     * Byte 12 is the volume limit level: 0=Off, 1=80% (legacy On), 2=60%,
+     * 3=70%, 4=85%, 5=90%; anything above 5 is refused. */
     if ((bytes[8] > 4u) || (bytes[9] > 4u) || (bytes[10] > 1u)
-        || (bytes[11] > 2u) || (bytes[12] > 1u) || (bytes[13] > 6u)
+        || (bytes[11] > 2u) || (bytes[12] > 5u) || (bytes[13] > 6u)
         || (bytes[15] > 1u) || (bytes[16] > 1u) || (bytes[17] > 2u)
         || (bytes[23] > 4u) || (den_prefs_sleep_timer_valid(bytes[32]) == 0u)
         || (bytes[33] > 1u) || (bytes[34] > 1u) || (bytes[35] > 2u)
@@ -316,7 +318,7 @@ den_err den_prefs_decode_settings_bin(const uint8_t *bytes, size_t length,
     decoded.backlight_index = bytes[9];
     decoded.shuffle = bytes[10];
     decoded.repeat = bytes[11];
-    decoded.volume_limit = bytes[12]; /* Legacy Off or 80% flag. */
+    decoded.volume_limit = bytes[12]; /* 0=Off, 1=80% (legacy On), 2..5=60/70/85/90%. */
     decoded.eq_preset = bytes[13];
     decoded.volume_255 = bytes[14];
     decoded.album_view_list = bytes[15];

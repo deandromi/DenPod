@@ -45,6 +45,8 @@ void den_playback_bridge_init(den_playback_bridge *bridge, den_app *app)
     bridge->i2s_write_fn = NULL;
     bridge->i2s_active_fn = NULL;
     bridge->queue_refresh_pending = 0u;
+    bridge->queue_synced_selected = 0u;
+    bridge->queue_synced_first = 0u;
     bridge->decoded_pcm = 0u;
     bridge->pmu = NULL;
     bridge->codec_powered_down = 0u;
@@ -204,10 +206,14 @@ void den_playback_bridge_service(den_playback_bridge *bridge)
             (void)den_playback_audio_service_transition(bridge);
             return;
         }
-        if (bridge->queue_refresh_pending &&
-            bridge->app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING &&
+        if (bridge->app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING &&
             bridge->app->ui_router.now_playing.view == DEN_UI_NP_VIEW_QUEUE)
-            den_playback_queue_sync_ui(bridge);
+        {
+            if (bridge->queue_refresh_pending)
+                den_playback_queue_sync_ui(bridge);
+            else
+                den_playback_queue_sync_ui_if_scrolled(bridge);
+        }
         uint8_t ui = (bridge->app->ui_router.now_playing.playing != 0u) ? 1u
                                                                        : 0u;
 
@@ -497,7 +503,20 @@ den_err den_playback_bridge_seek_ms(den_playback_bridge *bridge,
     }
     bridge->ms_rem_acc = 0u;
     if (wait_for_frame)
+    {
+        /* FLAC lands on the next decoded frame, which only arrives once
+         * playback resumes. While paused no frame will come, so mirror the
+         * target into the model and the Now Playing clock now: the elapsed
+         * time, the progress bar and repeated Next/Prev scrubs advance
+         * smoothly, and the decode pull refines to the exact frame on
+         * resume. A running seek keeps waiting for the landing frame. */
+        if (bridge->running == 0u)
+        {
+            (void)den_model_playback_seek(&bridge->playback, target_ms);
+            den_playback_nowplaying_update_clock(bridge);
+        }
         return DEN_ERR_BUSY;
+    }
     if (bridge->format == DEN_INDEX_FORMAT_ALAC ||
         bridge->format == DEN_INDEX_FORMAT_AAC)
         target_ms = den_playback_udiv64((uint64_t)actual * 1000u, rate);
@@ -587,7 +606,12 @@ den_err den_playback_bridge_seek_lyric(den_playback_bridge *bridge,
         return DEN_ERR_ARGUMENT;
     if (!bridge->started || bridge->gapless_pending || bridge->preview ||
         bridge->current == DEN_MODEL_TRACK_NONE)
+    {
+        /* No stream to seek in: leave manual browsing rather than
+         * stranding the Lyrics view on a refused seek. */
+        den_playback_bridge_reset_lyric_scroll(bridge);
         return DEN_ERR_STATE;
+    }
 
     target_ms = bridge->library->lyric_times_ms[lyric_index];
     err = den_playback_bridge_seek_ms(bridge, target_ms);
@@ -604,7 +628,15 @@ den_err den_playback_bridge_seek_lyric(den_playback_bridge *bridge,
     else if (err == DEN_ERR_BUSY)
         bridge->lyric_seek_waiting = 1u;
     else
+    {
+        if (err == DEN_ERR_STATE)
+        {
+            /* A refused seek must not leave the Lyrics view stuck in
+             * manual browsing: snap back to live follow cleanly. */
+            den_playback_bridge_reset_lyric_scroll(bridge);
+        }
         return err;
+    }
 
     if (!bridge->running)
     {

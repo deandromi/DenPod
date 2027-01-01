@@ -1011,13 +1011,16 @@ static int case_direct_game_keys(void)
         CHECK_EQ(g->tiles[target[i]], 6u);
         CHECK_EQ(g->motion, DEN_UI_GAME_STEPS);
         rng = g->rng.state;
-        den_fake_time_advance(1200000u);
-        CHECK(pass_ok());
-        CHECK_EQ(g->motion, 0u);
+        /* Release before the long wait: a Menu held 750 ms now leaves the
+         * game for Root (case_menu_hold_inside_games_returns_to_root), so
+         * the motion drain is watched with the key already up. */
         den_fake_wheel_press(keys[i], 0);
         CHECK(pass_ok());
         den_fake_time_advance(DEN_WHEEL_DEBOUNCE_US);
         CHECK(pass_ok());
+        den_fake_time_advance(1200000u);
+        CHECK(pass_ok());
+        CHECK_EQ(g->motion, 0u);
         CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_GAME2048);
         CHECK_EQ(app.ui_router.now_playing.playing, 1u);
         CHECK_EQ(g->rng.state, rng);
@@ -1064,6 +1067,41 @@ static int case_direct_game_keys(void)
     CHECK(press(DEN_WHEEL_RAW_PLAY));
     CHECK_EQ(app.ui_router.game_options, 1u);
     CHECK_EQ(app.ui_router.now_playing.playing, 1u);
+    return 0;
+}
+
+/* Menu held 750 ms inside a game dispatches DEN_UI_INPUT_MENU_HOLD and
+ * returns to Root — from button games and real-time games alike — while a
+ * short press keeps its in-game meaning (case_direct_game_keys). */
+static int case_menu_hold_inside_games_returns_to_root(void)
+{
+    static const den_ui_screen direct[] = {
+        DEN_UI_SCREEN_GAME2048, DEN_UI_SCREEN_SUDOKU, DEN_UI_SCREEN_CHESS
+    };
+    static const uint8_t hub[] = {
+        DEN_UI_GAME_SNAKE, DEN_UI_GAME_TETRIS, DEN_UI_GAME_MEMORY
+    };
+    uint32_t i;
+
+    CHECK_EQ(boot_the_app(), 0);
+    for (i = 0u; i < (sizeof direct / sizeof direct[0]); ++i)
+    {
+        CHECK_EQ(den_app_show_screen(&app, direct[i]), DEN_OK);
+        CHECK_EQ(app.ui_router.active, direct[i]);
+        CHECK(hold_menu());
+        CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_ROOT);
+        CHECK_EQ(app.ui_router.depth, 1u);
+    }
+    for (i = 0u; i < (sizeof hub / sizeof hub[0]); ++i)
+    {
+        CHECK_EQ(den_app_show_screen(&app, DEN_UI_SCREEN_GAMES), DEN_OK);
+        app.ui_router.games.selected = hub[i];
+        CHECK(press(DEN_WHEEL_RAW_CENTRE));
+        CHECK(app.ui_router.active >= DEN_UI_SCREEN_GAME2048);
+        CHECK(hold_menu());
+        CHECK_EQ(app.ui_router.active, DEN_UI_SCREEN_ROOT);
+        CHECK_EQ(app.ui_router.depth, 1u);
+    }
     return 0;
 }
 
@@ -2588,6 +2626,8 @@ static const struct den_test_case cases[] = {
     {"the sleep timer is disarmed while syncing",
      case_sleep_timer_disarmed_while_sync},
     {"game keys move once without playback actions", case_direct_game_keys},
+    {"Menu hold inside a game returns to Root",
+     case_menu_hold_inside_games_returns_to_root},
     {"both games persist and resume across a boot",
      case_games_persist_across_reboot},
     {"the three wheel games persist across a boot",

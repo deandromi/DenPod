@@ -16,6 +16,13 @@
 
 #define PB_FADE_ONE 32768u
 
+/* The volume limit level's ceiling on the 0..255 knob, one entry per level
+ * (0=Off, 1=80%, 2=60%, 3=70%, 4=85%, 5=90%): floor(percent * 255 / 100)
+ * keeps the knob at or below the cap. Shared by the codec write and the
+ * knob clamp in den_playback_audio_service_volume. */
+static const uint8_t pb_volume_ceiling[DEN_PREFS_VOLUME_LIMIT_LEVELS] =
+    { 255u, 204u, 153u, 178u, 216u, 229u };
+
 /* --- the equaliser's curve ------------------------------------------------ */
 
 /* §4.4's seven presets, as the five gains §11.11's five bands take. Index 0 is
@@ -135,8 +142,6 @@ uint8_t den_playback_audio_rate_supported(uint32_t rate)
 
 static void pb_audio_volume(den_playback_bridge *b, uint8_t force)
 {
-    /* Floor(percent * 255 / 100) keeps the knob at or below the cap. */
-    static const uint8_t ceiling[] = { 255u, 204u, 153u, 178u, 216u, 229u };
     uint8_t vol;
     uint8_t limit;
 
@@ -144,6 +149,8 @@ static void pb_audio_volume(den_playback_bridge *b, uint8_t force)
         return;
     vol = b->app->ui_router.now_playing.volume_255;
     limit = den_ui_router_volume_limit_level(&b->app->ui_router);
+    if (limit >= DEN_PREFS_VOLUME_LIMIT_LEVELS)
+        limit = 0u;
     if ((force == 0u) && (vol == b->last_vol_255)
         && (limit == b->last_vol_limit))
     {
@@ -153,7 +160,7 @@ static void pb_audio_volume(den_playback_bridge *b, uint8_t force)
     b->last_vol_limit = limit;
     if (pb_codec_ready(b) != 0u)
     {
-        uint8_t capped = vol < ceiling[limit] ? vol : ceiling[limit];
+        uint8_t capped = vol < pb_volume_ceiling[limit] ? vol : pb_volume_ceiling[limit];
         (void)den_codec_set_volume(b->codec, capped, 0u);
     }
 }
@@ -496,7 +503,38 @@ void den_playback_audio_service_volume(den_playback_bridge *b)
         return;
     vol = b->app->ui_router.now_playing.volume_255;
     limit = den_ui_router_volume_limit_level(&b->app->ui_router);
+    if (limit >= DEN_PREFS_VOLUME_LIMIT_LEVELS)
+        limit = 0u;
     visible = b->app->ui_router.now_playing.volume_visible;
+
+    /* Mirror active volume ceiling and playback speed into Now Playing so
+     * the wheel clamp, volume-bar tick, speed badge, and vinyl pitch slider
+     * stay truthful whenever Settings or a companion import changes them. */
+    {
+        uint8_t ceiling = (limit == 0u) ? 0u : pb_volume_ceiling[limit];
+        uint8_t speed = den_ui_router_playback_speed(&b->app->ui_router);
+        if ((b->app->ui_router.now_playing.volume_ceiling != ceiling)
+            || (b->app->ui_router.now_playing.playback_speed != speed))
+        {
+            b->app->ui_router.now_playing.volume_ceiling = ceiling;
+            b->app->ui_router.now_playing.playback_speed = speed;
+            ++b->app->ui_router.now_playing.revision;
+            if (b->app->ui_router.active == DEN_UI_SCREEN_NOW_PLAYING)
+                b->app->draw_pending = 1u;
+        }
+    }
+
+    /* The ceiling pulls the knob down with it: the knob and the bar must
+     * never claim a volume above the cap the codec actually plays at
+     * (100% on the knob while capped at 60%). The clamped knob is a real
+     * change, so it takes the same debounced persist as a wheel turn. */
+    if (vol > pb_volume_ceiling[limit])
+    {
+        vol = pb_volume_ceiling[limit];
+        b->app->ui_router.now_playing.volume_255 = vol;
+        b->volume_dirty = 1u;
+        b->volume_dirty_since_us = den_time_now();
+    }
 
     /* A quiet second after the last detent writes the knob once, not
      * once per click (each append is a state-log write on the audio

@@ -579,6 +579,14 @@ static void pb_stop_stream_ex(den_playback_bridge *b, uint8_t save_resume,
 void den_playback_track_stop_stream(den_playback_bridge *b, uint8_t save_resume)
 {
     pb_stop_stream_ex(b, save_resume, 1u);
-    if (save_resume != 0u && b->app != NULL)
-        den_ui_now_playing_set_liner_note(&b->app->ui_router.now_playing, NULL);
+    if (b->app != NULL)
+    {
+        /* The stopped track's lyrics must not stay published: the Lyrics
+         * view would keep drawing another track's lines, and a lyric seek
+         * would refuse against a stream that no longer exists. */
+        b->app->ui_router.now_playing.lyrics = NULL;
+        b->app->ui_router.now_playing.lyric_count = 0u;
+        if (save_resume != 0u)
+            den_ui_now_playing_set_liner_note(&b->app->ui_router.now_playing, NULL);
+    }
 }

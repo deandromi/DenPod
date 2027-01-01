@@ -566,10 +566,21 @@ static int case_audio_preferences_and_settings_bin(void)
     CHECK_EQ(den_prefs_decode_settings_bin(bytes, sizeof bytes, &out), DEN_ERR_ARGUMENT);
     CHECK_EQ(out.playback_speed, 4u);
     bytes[36] = 0u;
-    bytes[12] = 2u;
+
+    /* Byte 12 is the volume limit level: all six levels are accepted
+     * (0=Off, 1=80% legacy On, 2=60%, 3=70%, 4=85%, 5=90%) and 6 is
+     * refused, so a companion writing any level round-trips. */
+    for (uint8_t level = 0u; level < 6u; ++level)
+    {
+        bytes[12] = level;
+        den_prefs_put32(&bytes[60], den_crc32c(0u, bytes, 60u));
+        CHECK_EQ(den_prefs_decode_settings_bin(bytes, sizeof bytes, &out), DEN_OK);
+        CHECK_EQ(out.volume_limit, level);
+    }
+    bytes[12] = 6u;
     den_prefs_put32(&bytes[60], den_crc32c(0u, bytes, 60u));
     CHECK_EQ(den_prefs_decode_settings_bin(bytes, sizeof bytes, &out), DEN_ERR_ARGUMENT);
-    CHECK_EQ(out.volume_limit, 1u);
+    CHECK_EQ(out.volume_limit, 5u);
     return 0;
 }
 
