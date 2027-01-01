@@ -11,6 +11,25 @@ import AVFoundation
 import Foundation
 import DenPodCompanion
 
+/// Owns the non-Sendable AVAudioEngine graph so `DiscoverAudioPlayer` (which is
+/// `@MainActor`) never touches non-Sendable properties from its own nonisolated
+/// `deinit` on Swift 6.2 (`macos-26` CI runner).
+private final class DiscoverAudioGraphBox: @unchecked Sendable {
+    let engine = AVAudioEngine()
+    let playerNode = AVAudioPlayerNode()
+    let gainStage = AVAudioUnitEQ(numberOfBands: 1)
+
+    init() {
+        engine.attach(playerNode)
+        engine.attach(gainStage)
+    }
+
+    deinit {
+        playerNode.stop()
+        engine.stop()
+    }
+}
+
 @MainActor @Observable
 final class DiscoverAudioPlayer {
     // MARK: Observable state
@@ -28,9 +47,10 @@ final class DiscoverAudioPlayer {
 
     // MARK: Engine
 
-    private let engine = AVAudioEngine()
-    private let playerNode = AVAudioPlayerNode()
-    private let gainStage = AVAudioUnitEQ(numberOfBands: 1)
+    private let audioGraph = DiscoverAudioGraphBox()
+    private var engine: AVAudioEngine { audioGraph.engine }
+    private var playerNode: AVAudioPlayerNode { audioGraph.playerNode }
+    private var gainStage: AVAudioUnitEQ { audioGraph.gainStage }
     private let synthesizer = AVSpeechSynthesizer()
     private var speechDelegate: DiscoverSpeechDelegate?
     private var positionTask: Task<Void, Never>?
@@ -56,21 +76,12 @@ final class DiscoverAudioPlayer {
     private var resumeTarget: ResumeTarget?
 
     init() {
-        engine.attach(playerNode)
-        engine.attach(gainStage)
         let delegate = DiscoverSpeechDelegate()
         delegate.onFinish = { [weak self] in
             Task { @MainActor in self?.handleUtteranceFinished() }
         }
         synthesizer.delegate = delegate
         speechDelegate = delegate
-    }
-
-    deinit {
-        // The synthesizer is owned here, so its own teardown stops any
-        // speech; views also call stop() on disappear (audio never leaks).
-        engine.stop()
-        playerNode.stop()
     }
 
     // MARK: Transport core

@@ -16,7 +16,7 @@ final class TagEditorUIWiringTests: XCTestCase {
 
     private var tempDir: URL!
 
-    override func setUpWithError() throws {
+    override func setUp() async throws {
         tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("TagEditorUIWiringTests-\(UUID().uuidString)",
                                     isDirectory: true)
@@ -24,8 +24,10 @@ final class TagEditorUIWiringTests: XCTestCase {
                                                 withIntermediateDirectories: true)
     }
 
-    override func tearDownWithError() throws {
-        try? FileManager.default.removeItem(at: tempDir)
+    override func tearDown() async throws {
+        if let tempDir {
+            try? FileManager.default.removeItem(at: tempDir)
+        }
     }
 
     // MARK: - byte builders
@@ -598,7 +600,6 @@ final class TagEditorUIWiringTests: XCTestCase {
         // A file that is not a valid container — applying any action fails.
         let badURL = try write(Data("garbage".utf8), "exec-bad.flac")
 
-        let coverHash = ContentHash.of(data: cover)
         let actions: [ArchaeologyFixAction] = [
             .propagateCover(targetPath: "Music/exec-target.flac",
                             targetURL: targetURL,
